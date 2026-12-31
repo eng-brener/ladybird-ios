@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Teste</title>
+<style>body{font:20px sans-serif;margin:16px}button,input,select,textarea{font-size:20px;display:block;margin:10px 0;width:300px;height:44px}#log{height:120px;background:#eef;overflow:hidden;white-space:pre-line}</style>
+<div id="log">pronto</div>
+<button onclick="log('clique')">Botao</button>
+<input id="i" oninput="log('texto='+this.value)" onkeydown="if(event.key=='Enter')log('enter')" placeholder="campo">
+<button onclick="alert('ola');log('alertou')">Alerta</button>
+<button onclick="log('confirmou='+confirm('sim?'))">Confirma</button>
+<select onchange="log('opcao='+this.value)"><option>um<option>dois<option>tres</select>
+<a href="two.html">pagina dois</a><br><br><a href="two.html" target="_blank">nova aba</a>
+<div style="height:3000px;background:linear-gradient(#fff,#08f)"></div><p id="fim">fim</p>
+<script>
+let L=[];function log(t){L.unshift(t);document.getElementById('log').textContent=L.slice(0,4).join('\n');fetch('/log?'+encodeURIComponent(t))}
+addEventListener('scroll',()=>{clearTimeout(window.T);T=setTimeout(()=>log('rolou='+Math.round(scrollY)),200)})
+addEventListener('contextmenu',()=>log('menu'))
+</script>

@@ -1,0 +1,24 @@
+diff --git a/Libraries/LibDevTools/CMakeLists.txt b/Libraries/LibDevTools/CMakeLists.txt
+index e5e04579d9fa1b20fddf142a26a8103711b08d96..ab399dfd6fe7f9938cd7071deeb5a7e88f123978 100644
+--- a/Libraries/LibDevTools/CMakeLists.txt
++++ b/Libraries/LibDevTools/CMakeLists.txt
+@@ -44,7 +44,9 @@ set(SOURCES
+     StorageHelpers.cpp
+ )
+ 
+-if (APPLE)
++if (IOS)
++    list(APPEND SOURCES "${LADYBIRD_IOS_DIR}/port/LibDevTools.cpp")
++elseif (APPLE)
+     list(APPEND SOURCES LaunchApplicationMacOS.mm)
+     set_source_files_properties(LaunchApplicationMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+ endif()
+@@ -53,5 +55,7 @@ ladybird_lib(LibDevTools devtools EXPLICIT_SYMBOL_EXPORT)
+ target_link_libraries(LibDevTools PRIVATE LibCore LibFileSystem LibHTTP LibTextCodec LibURL LibWebCommon)
+ 
+ if (APPLE)
+-    target_link_libraries(LibDevTools PRIVATE "-framework AppKit")
++    if (NOT IOS)
++        target_link_libraries(LibDevTools PRIVATE "-framework AppKit")
++    endif()
+ endif()

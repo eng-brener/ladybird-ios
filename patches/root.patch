@@ -1,0 +1,51 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b6bb7d28fdbeb32f0b129fe6878913418e101ffd..bdc324ea9130a670fd4352422d83966d962db0ba 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,7 +5,7 @@ include("Meta/CMake/environment.cmake")
+ # vcpkg flags depend on what linker we are using
+ include("Meta/CMake/use_linker.cmake")
+ 
+-if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
++if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+     set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4)
+ endif()
+ 
+@@ -14,7 +14,7 @@ if (CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg.cmake$")
+     set(CMAKE_PROJECT_ladybird_INCLUDE_BEFORE "Meta/CMake/vcpkg/generate_vcpkg_toolchain_variables.cmake")
+ endif()
+ 
+-if (APPLE AND NOT CMAKE_OSX_SYSROOT)
++if (APPLE AND NOT CMAKE_OSX_SYSROOT AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+     set(CMAKE_OSX_SYSROOT macosx)
+ endif()
+ 
+@@ -96,6 +96,9 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${LINKER_FLAGS}")
+ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${LINKER_FLAGS}")
+ set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${LINKER_FLAGS}")
+ 
++if (IOS)
++    include_directories("${LADYBIRD_IOS_DIR}/compat/include")
++endif()
+ include_directories(${LADYBIRD_SOURCE_DIR})
+ include_directories(Libraries)
+ include_directories(Services)
+@@ -137,7 +140,18 @@ if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
+ endif()
+ 
+ if (ENABLE_GUI_TARGETS)
++    if (IOS)
++        include("${LADYBIRD_IOS_DIR}/cmake/services.cmake")
++    else()
++        macro(ladybird_add_executable)
++            add_executable(${ARGN})
++        endmacro()
++    endif()
+     add_subdirectory(Services)
++    if (IOS)
++        add_subdirectory("${LADYBIRD_IOS_DIR}/app" "${CMAKE_BINARY_DIR}/ios")
++        return()
++    endif()
+     add_subdirectory(UI)
+ 
+     include(check_skia_confinement)

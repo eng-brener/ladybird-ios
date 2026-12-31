@@ -1,0 +1,42 @@
+diff --git a/AK/Platform.h b/AK/Platform.h
+index 10b4d18fa1084b922ffeb65e3630b32107bf839b..1efbf16b10642a0d255c2f4ba571a1d19d652d13 100644
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -87,14 +87,14 @@
+ #    define AK_OS_LINUX
+ #endif
+ 
+-#if defined(__APPLE__) && defined(__MACH__) && !defined(__IOS__)
++#if defined(__APPLE__) && defined(__MACH__)
++#    include <TargetConditionals.h>
+ #    define AK_OS_MACOS
+ #    define AK_OS_BSD_GENERIC
+-#endif
+-
+-#if defined(__IOS__)
+-#    define AK_OS_IOS
+-#    define AK_OS_BSD_GENERIC
++// NB: iOS is macOS as far as almost all of the system API goes, so it takes the same code. AK_OS_IOS marks what it lacks.
++#    if TARGET_OS_IPHONE
++#        define AK_OS_IOS
++#    endif
+ #endif
+ 
+ #if defined(__FreeBSD__)
+diff --git a/AK/Rust/src/region.rs b/AK/Rust/src/region.rs
+index 9bf872484088376c91b02a88f1567941818d0190..d5322b009e4a52ed605e9e38bf41bbaf8395f392 100644
+--- a/AK/Rust/src/region.rs
++++ b/AK/Rust/src/region.rs
+@@ -280,7 +280,11 @@ pub fn address_space_size() -> usize {
+         // NB: No limit is the largest number there is.
+         size.min(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+     }
+-    #[cfg(not(all(target_os = "linux", not(miri))))]
++    // NB: An app without the extended virtual addressing entitlement gets about this much on a device, whatever the
++    //     simulator has.
++    #[cfg(target_os = "ios")]
++    return 8 << 30;
++    #[cfg(not(any(target_os = "ios", all(target_os = "linux", not(miri)))))]
+     usize::MAX
+ }
+ 

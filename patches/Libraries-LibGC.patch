@@ -1,0 +1,238 @@
+diff --git a/Libraries/LibGC/BlockAllocator.cpp b/Libraries/LibGC/BlockAllocator.cpp
+index b105ebf6c41c3ad8a1bfb431694210c8455bc4ca..d64235e09e933d9844e5bf44b0942de197d7fdaa 100644
+--- a/Libraries/LibGC/BlockAllocator.cpp
++++ b/Libraries/LibGC/BlockAllocator.cpp
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Format.h>
+ #include <AK/Assertions.h>
+ #include <AK/Checked.h>
+ #include <AK/Mutex.h>
+@@ -17,6 +18,16 @@
+ #include <LibGC/HeapBlock.h>
+ #include <LibGC/HeapRegion.h>
+ 
++#if defined(AK_OS_IOS)
++#    include <unistd.h>
++
++// The app gives each of its tabs a part of the low addresses, if it can. Whoever links LibGC into one replaces this.
++extern "C" __attribute__((weak)) void* ladybird_take_low_addresses(size_t*)
++{
++    return nullptr;
++}
++#endif
++
+ extern "C" {
+ GC_API FlatPtr js_heap_region_base = 0;
+ }
+@@ -36,6 +47,11 @@ public:
+ 
+     HeapRegion()
+     {
++#if defined(AK_OS_IOS)
++        reserve_part_of_low_addresses();
++        publish_base(m_base);
++        return;
++#endif
+         m_base = reserve();
+         VERIFY(m_base % size == 0);
+         // NB: The guards at either end of the region are never committed.
+@@ -55,6 +71,55 @@ public:
+     FlatPtr end() const { return start() + size; }
+ 
+ private:
++#if defined(AK_OS_IOS)
++    // An iOS app has far less address space than the region takes, all of it at low addresses. So the region is the
++    // first 32 GiB of the address space, whose base is 0, and only a part of it is reserved for cells. Nothing is mapped
++    // below 4 GiB there, which is the low guard. Memory that is not ours lies around the part that is, so telling whether
++    // an address is in a cell takes the bounds of that part (see rust_gc_is_in_heap_region()).
++    void reserve_part_of_low_addresses()
++    {
++        size_t given_size = 0;
++        if (auto given = reinterpret_cast<FlatPtr>(ladybird_take_low_addresses(&given_size))) {
++            auto first_chunk = align_up_to(given, FFI::CHUNK_SIZE);
++            auto end = align_down_to(given + given_size, FFI::CHUNK_SIZE);
++            VERIFY(first_chunk >= HEAP_REGION_LOW_GUARD_SIZE && end <= size - HEAP_REGION_HIGH_GUARD_SIZE);
++            m_base = 0;
++            FFI::rust_gc_heap_region_init(nullptr, first_chunk, end - FFI::CHUNK_SIZE);
++            return;
++        }
++
++        static constexpr size_t largest_part = 512 * MiB;
++        static constexpr size_t smallest_part = 64 * MiB;
++        for (size_t part = largest_part; part >= smallest_part; part /= 2) {
++            // NB: Every tab has a region in the same address space, so each leaves room for more.
++            if (part > smallest_part) {
++                auto with_room_for_others = Core::System::reserve_address_space(3 * part, Core::System::MemoryTag::GarbageCollector, HEAP_REGION_LOW_GUARD_SIZE);
++                if (with_room_for_others.is_error())
++                    continue;
++                auto end = reinterpret_cast<FlatPtr>(with_room_for_others.value()) + 3 * part;
++                MUST(Core::System::release_address_space(with_room_for_others.value(), 3 * part));
++                if (end > size)
++                    continue;
++            }
++            auto reservation_size = part + FFI::CHUNK_SIZE;
++            auto reservation = Core::System::reserve_address_space(reservation_size, Core::System::MemoryTag::GarbageCollector, HEAP_REGION_LOW_GUARD_SIZE);
++            if (reservation.is_error())
++                continue;
++            auto first_chunk = align_up_to(reinterpret_cast<FlatPtr>(reservation.value()), FFI::CHUNK_SIZE);
++            if (first_chunk < HEAP_REGION_LOW_GUARD_SIZE || first_chunk + part > size - HEAP_REGION_HIGH_GUARD_SIZE) {
++                MUST(Core::System::release_address_space(reservation.value(), reservation_size));
++                continue;
++            }
++            m_base = 0;
++            FFI::rust_gc_heap_region_init(nullptr, first_chunk, first_chunk + part - FFI::CHUNK_SIZE);
++            return;
++        }
++        // NB: This ends the tab. A failed verification would end the app with it.
++        warnln("There is no address space left for another JavaScript heap");
++        _exit(1);
++    }
++#endif
++
+     static FlatPtr reserve()
+     {
+         static_assert(sizeof(FlatPtr) >= sizeof(u64));
+diff --git a/Libraries/LibGC/PrimitiveStorage.cpp b/Libraries/LibGC/PrimitiveStorage.cpp
+index 2c7666c611b5cab8645b099cf6dd5ec5ec8a29f4..1d5fc8c74b2ecfca27c74fb1956309d51be49520 100644
+--- a/Libraries/LibGC/PrimitiveStorage.cpp
++++ b/Libraries/LibGC/PrimitiveStorage.cpp
+@@ -100,7 +100,24 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
+     // NB: A small address space, such as the 512 GiB of a 39-bit one, gets a smaller cage, down to the minimum. Offsets
+     //     are masked with the size of the cage reserved, so the guard after it holds for every size.
+     for (size_t cage_size = largest_cage_size();; cage_size /= 2) {
++#if defined(AK_OS_IOS)
++        // NB: Every tab has a cage in the same address space, so each leaves room for more.
++        if (cage_size > PrimitiveStorage::minimum_cage_size) {
++            auto with_room_for_others = Core::System::reserve_address_space(3 * cage_size, Core::System::MemoryTag::GarbageCollector);
++            if (with_room_for_others.is_error())
++                continue;
++            MUST(Core::System::release_address_space(with_room_for_others.value(), 3 * cage_size));
++        }
++#endif
++#if defined(AK_OS_IOS)
++        // NB: Cells have to be in the first 32 GiB (see HeapRegion), and nothing else does. Only some devices let an app
++        //     have more than that.
++        auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector, 64 * GiB);
++        if (mapping.is_error())
++            mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector);
++#else
+         auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector);
++#endif
+         if (mapping.is_error()) {
+             if (cage_size <= PrimitiveStorage::minimum_cage_size)
+                 return mapping.release_error();
+diff --git a/Libraries/LibGC/PrimitiveStorage.h b/Libraries/LibGC/PrimitiveStorage.h
+index e7bdce52d22e8105bdb747013b96541fe11cc10d..28ef9e35be08c14ad38aa6dfe3b101e8c4606421 100644
+--- a/Libraries/LibGC/PrimitiveStorage.h
++++ b/Libraries/LibGC/PrimitiveStorage.h
+@@ -31,14 +31,27 @@ public:
+         Yes,
+     };
+ 
++#if defined(AK_OS_IOS)
++    static constexpr size_t default_cage_size = 512ull * MiB;
++#else
+     static constexpr size_t default_cage_size = 4ull * TiB;
++#endif
+     static_assert(is_power_of_two(default_cage_size));
++#if defined(AK_OS_IOS)
++    static constexpr size_t minimum_cage_size = 64ull * MiB;
++#else
+     static constexpr size_t minimum_cage_size = 16ull * GiB;
++#endif
+     // NB: JIT code accesses typed array elements at a masked offset plus a
+     //     zero-extended 32-bit index scaled by at most 8, which this keeps in
+     //     inaccessible memory past the cage.
++#if defined(AK_OS_IOS)
++    // Only JIT code needs the large guard, and there is none on iOS.
++    static constexpr size_t cage_guard_size = 64ull * KiB;
++#else
+     static constexpr size_t cage_guard_size = 32ull * GiB;
+     static_assert(cage_guard_size >= (1ull << 32) * 8, "JIT typed array accesses reach a 32-bit index times 8 bytes past a masked offset");
++#endif
+     static constexpr size_t invalid_offset = NumericLimits<size_t>::max();
+ 
+     static PrimitiveStorage& the();
+diff --git a/Libraries/LibGC/Rust/src/block_pool.rs b/Libraries/LibGC/Rust/src/block_pool.rs
+index 012f4c5d83e4972b9b55250e833a8ea6374d781b..3c7c4bbcc29c81cb146c4269b3b55eaaede13daa 100644
+--- a/Libraries/LibGC/Rust/src/block_pool.rs
++++ b/Libraries/LibGC/Rust/src/block_pool.rs
+@@ -47,6 +47,7 @@ fn block_pointer(address: usize) -> NonNull<u8> {
+ /// The part of the heap region that blocks come from: the chunks between the guards at either end.
+ struct Region {
+     base: usize,
++    first_chunk_offset: usize,
+     last_chunk_offset: usize,
+     chunks: Mutex<Chunks>,
+ }
+@@ -178,6 +179,13 @@ impl Region {
+         unsafe { os::populate(block_pointer(chunk), CHUNK_SIZE) };
+     }
+ 
++    /// Whether `address` is in the part of the region that chunks come from.
++    #[inline(always)]
++    fn contains(&self, address: usize) -> bool {
++        let size = self.last_chunk_offset + CHUNK_SIZE - self.first_chunk_offset;
++        address.wrapping_sub(self.base + self.first_chunk_offset) < size
++    }
++
+     fn committed_end(&self) -> usize {
+         self.base + lock(&self.chunks).next_chunk_offset
+     }
+@@ -622,6 +630,7 @@ pub extern "C" fn rust_gc_heap_region_init(base: *mut u8, first_chunk_offset: us
+         assert!(base.is_multiple_of(CHUNK_SIZE) && first_chunk_offset.is_multiple_of(CHUNK_SIZE));
+         let region = Region {
+             base,
++            first_chunk_offset,
+             last_chunk_offset,
+             chunks: Mutex::new(Chunks {
+                 next_chunk_offset: first_chunk_offset,
+@@ -635,6 +644,17 @@ pub extern "C" fn rust_gc_heap_region_init(base: *mut u8, first_chunk_offset: us
+     });
+ }
+ 
++/// Whether `address` is where cells can be. On iOS the region has memory in it that is not the collector's.
++#[inline(always)]
++pub(crate) fn is_in_heap_region(address: usize) -> bool {
++    REGION.get().is_some_and(|region| region.contains(address))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn rust_gc_is_in_heap_region(address: usize) -> bool {
++    is_in_heap_region(address)
++}
++
+ /// The end of the part of the region that chunks were committed from so far. No block starts at or above it.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn rust_gc_heap_region_committed_end() -> usize {
+diff --git a/Libraries/LibGC/Rust/src/evacuation.rs b/Libraries/LibGC/Rust/src/evacuation.rs
+index 7b978ab4262be4104d2bd76a7fb792ff84b8b3e8..ef9dd5e8979cd538b056d6f08ba47626e97e7949 100644
+--- a/Libraries/LibGC/Rust/src/evacuation.rs
++++ b/Libraries/LibGC/Rust/src/evacuation.rs
+@@ -400,6 +400,9 @@ impl EvacuationSet {
+ 
+     #[inline(always)]
+     fn is_in_heap_region(&self, address: usize) -> bool {
++        if cfg!(target_os = "ios") {
++            return crate::block_pool::is_in_heap_region(address);
++        }
+         (address.wrapping_sub(self.layout.heap_region_base) as u64) <= self.layout.value_offset_mask
+     }
+ 
+diff --git a/Libraries/LibGC/Rust/src/marker.rs b/Libraries/LibGC/Rust/src/marker.rs
+index 0f6e2d8a3f17f5e032e142ec377d4771b8373fec..ef37351c1df02834aefee2167c94e3b11e39dc96 100644
+--- a/Libraries/LibGC/Rust/src/marker.rs
++++ b/Libraries/LibGC/Rust/src/marker.rs
+@@ -234,6 +234,9 @@ impl Job<'_> {
+     /// Whether `address` is in the heap region, and so in a cell, since the collector only records slots in cells.
+     #[inline(always)]
+     fn is_in_heap_region(&self, address: usize) -> bool {
++        if cfg!(target_os = "ios") {
++            return crate::block_pool::is_in_heap_region(address);
++        }
+         (address.wrapping_sub(self.layout.heap_region_base) as u64) <= self.layout.value_offset_mask
+     }
+ }

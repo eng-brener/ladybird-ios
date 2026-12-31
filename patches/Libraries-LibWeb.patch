@@ -1,0 +1,18 @@
+diff --git a/Libraries/LibWeb/Rust/src/stage_thread.rs b/Libraries/LibWeb/Rust/src/stage_thread.rs
+index d97b1fa56ac96059cc86a43755b454f4a5f7744f..e42ffa3f6a2ec41d4be752a0fea7fc0d32aa00d8 100644
+--- a/Libraries/LibWeb/Rust/src/stage_thread.rs
++++ b/Libraries/LibWeb/Rust/src/stage_thread.rs
+@@ -132,7 +132,12 @@ pub extern "C" fn stage_thread_set_flight_finished(finished: extern "C" fn()) {
+ // Building and laying out boxes recurse once per tree level. The 8 MiB Linux and macOS give a process's main thread
+ // overflowed at about 5700 nested elements in release builds and fewer in debug builds. A thread stack is reserved,
+ // not committed, so the larger size costs address space only.
+-pub(crate) const STAGE_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
++// NB: On iOS, every tab has such threads in the one address space that the app has, which is small.
++pub(crate) const STAGE_THREAD_STACK_SIZE: usize = if cfg!(target_os = "ios") {
++    16 * 1024 * 1024
++} else {
++    64 * 1024 * 1024
++};
+ 
+ /// How long a stage thread waits for a job before it gives back the memory it freed.
+ const IDLE_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(1);

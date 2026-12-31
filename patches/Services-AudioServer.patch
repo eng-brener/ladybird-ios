@@ -1,0 +1,140 @@
+diff --git a/Services/AudioServer/CMakeLists.txt b/Services/AudioServer/CMakeLists.txt
+index 4f8358d7c472fcfdbe6b04a567ad63678ef290fa..022b393ef9c248d824f1c6e2631125cb3c6ab3d3 100644
+--- a/Services/AudioServer/CMakeLists.txt
++++ b/Services/AudioServer/CMakeLists.txt
+@@ -42,12 +42,20 @@ if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+     target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
+     target_link_libraries(audioserverservice PRIVATE PkgConfig::PULSEAUDIO)
+ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
+-    target_sources(audioserverservice PRIVATE
+-        AudioDevicesCoreAudio.cpp
+-        PlaybackStreamAudioUnit.cpp
+-        RecordStreamAudioUnit.cpp
+-    )
+-    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
++    if (IOS)
++        target_sources(audioserverservice PRIVATE
++            PlaybackStreamAudioUnit.cpp
++            "${LADYBIRD_IOS_DIR}/port/AudioServer.cpp"
++        )
++        target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
++    else()
++        target_sources(audioserverservice PRIVATE
++            AudioDevicesCoreAudio.cpp
++            PlaybackStreamAudioUnit.cpp
++            RecordStreamAudioUnit.cpp
++        )
++        target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
++    endif()
+     find_library(AUDIO_TOOLBOX AudioToolbox REQUIRED)
+     find_library(CORE_AUDIO CoreAudio REQUIRED)
+     find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
+diff --git a/Services/AudioServer/PlaybackStreamAudioUnit.cpp b/Services/AudioServer/PlaybackStreamAudioUnit.cpp
+index 07b43ce5656661b55c8dc3b9fe8004847c008d29..a211e41b85422c1874369fb0c8a2af0376aa4f16 100644
+--- a/Services/AudioServer/PlaybackStreamAudioUnit.cpp
++++ b/Services/AudioServer/PlaybackStreamAudioUnit.cpp
+@@ -21,7 +21,9 @@
+ 
+ #include <AudioToolbox/AudioFormat.h>
+ #include <AudioUnit/AudioUnit.h>
+-#include <CoreAudio/CoreAudio.h>
++#ifndef AK_OS_IOS
++#    include <CoreAudio/CoreAudio.h>
++#endif
+ #include <dispatch/dispatch.h>
+ 
+ namespace Audio {
+@@ -116,6 +118,17 @@ static ErrorOr<void> set_audio_unit_property(AudioComponentInstance& instance, u
+     return {};
+ }
+ 
++#ifdef AK_OS_IOS
++// The system plays the audio of the RemoteIO unit through whichever device it routes the audio of the app to.
++static AK::Duration hardware_latency_of_output(AudioComponentInstance& audio_unit)
++{
++    Float64 latency_in_seconds = 0;
++    UInt32 size = sizeof(latency_in_seconds);
++    if (AudioUnitGetProperty(audio_unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, AUDIO_UNIT_OUTPUT_BUS, &latency_in_seconds, &size) != noErr || latency_in_seconds <= 0)
++        return {};
++    return AK::Duration::from_seconds_f64(latency_in_seconds);
++}
++#else
+ static ErrorOr<AudioDeviceID> output_device_of_audio_unit(AudioComponentInstance& audio_unit)
+ {
+     AudioDeviceID device = kAudioObjectUnknown;
+@@ -167,6 +180,7 @@ static AK::Duration hardware_latency_of_output(AudioComponentInstance& audio_uni
+         latency += AK::Duration::from_time_units(static_cast<i64>(device_latency_in_frames) + static_cast<i64>(stream_latency_in_frames), 1, sample_rate);
+     return latency;
+ }
++#endif
+ 
+ static bool every_channel_has_a_known_position(ChannelMap const& channel_map)
+ {
+@@ -196,7 +210,11 @@ public:
+ 
+         AudioComponentDescription component_description;
+         component_description.componentType = kAudioUnitType_Output;
++#ifdef AK_OS_IOS
++        component_description.componentSubType = kAudioUnitSubType_RemoteIO;
++#else
+         component_description.componentSubType = kAudioUnitSubType_DefaultOutput;
++#endif
+         component_description.componentManufacturer = kAudioUnitManufacturer_Apple;
+         component_description.componentFlags = 0;
+         component_description.componentFlagsMask = 0;
+@@ -204,11 +222,13 @@ public:
+         auto* component = AudioComponentFindNext(NULL, &component_description);
+         AU_TRY(AudioComponentInstanceNew(component, &state->m_audio_unit));
+ 
++#ifndef AK_OS_IOS
+         // Without an output device the audio unit still starts but never asks for audio. Failing here lets the caller
+         // play into a stream whose clock keeps running instead.
+         auto device = TRY(output_device_of_audio_unit(state->m_audio_unit));
+         if (device == kAudioObjectUnknown)
+             return Error::from_string_literal("No audio output device");
++#endif
+ 
+         auto description = TRY(get_audio_unit_property<AudioStreamBasicDescription>(state->m_audio_unit, kAudioUnitProperty_StreamFormat));
+         auto device_channel_count = description->mChannelsPerFrame;
+@@ -297,6 +317,9 @@ public:
+             m_paused = Paused::No;
+             return {};
+         }
++#ifdef AK_OS_IOS
++        m_hardware_latency = hardware_latency_of_output(m_audio_unit);
++#else
+         // The output device can change while the unit is stopped. Without one the unit still starts but never asks
+         // for audio, which would leave the clocks of what plays into this stream stopped.
+         auto device = TRY(output_device_of_audio_unit(m_audio_unit));
+@@ -304,6 +327,7 @@ public:
+             return Error::from_string_literal("No audio output device");
+         // FIXME: Update the latency when the output device changes while the unit is running.
+         m_hardware_latency = hardware_latency_of_output(m_audio_unit, device, m_sample_specification.sample_rate());
++#endif
+         m_paused = Paused::No;
+         if (auto error = AudioOutputUnitStart(m_audio_unit); error != noErr) {
+             m_paused = Paused::Explicit;
+@@ -342,7 +366,9 @@ public:
+ 
+     ErrorOr<void> apply_volume()
+     {
++#ifndef AK_OS_IOS
+         AU_TRY(AudioUnitSetParameter(m_audio_unit, kHALOutputParam_Volume, kAudioUnitScope_Global, 0, m_volume.load(), 0));
++#endif
+         return {};
+     }
+ 
+@@ -387,6 +413,13 @@ private:
+             buffer_starts_playing_at += state.m_hardware_latency;
+             auto written_buffer = state.m_data_request_callback(output_buffer, buffer_starts_playing_at);
+             output_buffer.slice(written_buffer.size()).fill(0);
++#ifdef AK_OS_IOS
++            // The RemoteIO unit has no volume of its own.
++            if (auto volume = state.m_volume.load(); volume != 1) {
++                for (auto& sample : output_buffer)
++                    sample *= volume;
++            }
++#endif
+ 
+             if (written_buffer.is_empty()) {
+                 auto expected = Paused::No;

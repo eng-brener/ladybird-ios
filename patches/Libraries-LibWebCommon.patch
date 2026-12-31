@@ -1,0 +1,37 @@
+diff --git a/Libraries/LibWebCommon/WebView/Utilities.cpp b/Libraries/LibWebCommon/WebView/Utilities.cpp
+index d55d62c2921f3cc44ed74e07a04765a79130956c..d289e981c90ca1e6b186a1ca32a330e51b51591e 100644
+--- a/Libraries/LibWebCommon/WebView/Utilities.cpp
++++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
+@@ -14,6 +14,8 @@
+ #include <LibURL/URL.h>
+ #include <LibWebCommon/WebView/Utilities.h>
+ 
++#include <stdlib.h>
++
+ #define TOKENCAT(x, y) x##y
+ #define STRINGIFY(x) TOKENCAT(x, sv)
+ 
+@@ -54,6 +56,12 @@ static ErrorOr<ByteString> application_directory()
+     if (s_ladybird_binary_path.has_value())
+         return *s_ladybird_binary_path;
+ 
++#ifdef AK_OS_IOS
++    // The app tells where its bundle is, as the executable is not in there when another app hosts it.
++    if (auto const* bundle_path = getenv("LADYBIRD_IOS_BUNDLE_PATH"))
++        return ByteString { bundle_path };
++#endif
++
+     auto current_executable_path = TRY(Core::System::current_executable_path());
+     return LexicalPath::dirname(current_executable_path);
+ }
+@@ -76,7 +84,9 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
+ 
+     s_ladybird_resource_root = [] {
+         auto app_dir = MUST(application_directory());
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_IOS)
++        return LexicalPath(app_dir).append("BrowserData"sv).string();
++#elif defined(AK_OS_MACOS)
+         return LexicalPath(app_dir).parent().append("Resources"sv).string();
+ #else
+         return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();

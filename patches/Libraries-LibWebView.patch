@@ -1,0 +1,199 @@
+diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
+index 4f55230abd82e7f3582ed153932296c6f61b8824..f5575330f4d40d202d1a3de403edbcbb46316659 100644
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -1739,7 +1739,7 @@ ErrorOr<void> Application::create_profile([[maybe_unused]] Optional<StringView>
+ 
+ void Application::create_mach_port_server([[maybe_unused]] ByteString const& profile_identity)
+ {
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+     auto mach_process_name = ByteString::formatted("Ladybird-{}", profile_identity);
+     m_mach_port_server = make<IPC::MachBootstrapListener>(mach_server_name_for_process(mach_process_name, Core::System::getpid()));
+     set_mach_server_name(m_mach_port_server->server_port_name());
+@@ -2898,6 +2898,10 @@ void Application::crash_compositor_process()
+ 
+ TabProcesses Application::tab_processes() const
+ {
++#if defined(AK_OS_IOS)
++    // NB: Helpers share the memory and addresses of the one process that iOS gives us, and keep some once they are done.
++    return TabProcesses::PerTabWithoutSiteIsolation;
++#endif
+     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
+     if (browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
+         return TabProcesses::PerTabWithoutSiteIsolation;
+@@ -2961,6 +2965,9 @@ ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_fram
+ 
+ bool Application::keeps_spare_web_content_process() const
+ {
++#if defined(AK_OS_IOS)
++    return false;
++#endif
+     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
+     // session and can race browser shutdown while bootstrapping.
+     if (browser_options().webdriver_browser_endpoint.has_value())
+diff --git a/Libraries/LibWebView/CMakeLists.txt b/Libraries/LibWebView/CMakeLists.txt
+index b052492a4789f6d51c82bb3b56c09c3a9d3549b1..3687bd743def1338f41bf9ee1db195e6bcd79375 100644
+--- a/Libraries/LibWebView/CMakeLists.txt
++++ b/Libraries/LibWebView/CMakeLists.txt
+@@ -171,6 +171,10 @@ if (APPLE)
+         StringConversionsMacOS.mm
+     )
+     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
++    if (IOS)
++        list(REMOVE_ITEM SOURCES FidoHIDDeviceMacOS.cpp ProcessReaper.cpp QuarantineMacOS.mm)
++        list(APPEND SOURCES "${LADYBIRD_IOS_DIR}/port/LibWebView.cpp")
++    endif()
+ elseif (LINUX)
+     list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp CrashSymbolizerClient.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+ endif()
+@@ -299,7 +303,10 @@ if (LINUX)
+ endif()
+ 
+ if (APPLE)
+-    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
++    if (NOT IOS)
++        target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices")
++    endif()
++    target_link_libraries(LibWebView PRIVATE "-framework CoreBluetooth" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
+ endif()
+ 
+ if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+diff --git a/Libraries/LibWebView/HelperProcess.cpp b/Libraries/LibWebView/HelperProcess.cpp
+index dd624ce980527336b1dca04dfcd353b36272db4c..12178ddfad0720542dbaa2cab878be3953d2c910 100644
+--- a/Libraries/LibWebView/HelperProcess.cpp
++++ b/Libraries/LibWebView/HelperProcess.cpp
+@@ -178,7 +178,7 @@ static ErrorOr<CPUProfiler> launch_cpu_profiler(StringView server_name, pid_t pi
+ #endif
+ }
+ 
+-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
++#if (defined(AK_OS_MACOS) && !defined(AK_OS_IOS)) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
+ static Optional<PlatformFeatures::FeatureProcess> feature_process_for(ProcessType process_type)
+ {
+     switch (process_type) {
+@@ -232,7 +232,13 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
+     // look the Browser up by name.
+     // NB: The helper is told to do without its half of the sandbox exactly when it is launched without the other half.
+     RefPtr<Core::ProcessLaunchSandbox> launch_sandbox;
+-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
++#if defined(AK_OS_IOS)
++    // NB: Every helper runs in the process of the app, which iOS has in a sandbox of its own.
++    auto disable_sandbox = DisableSandbox::Yes;
++#else
++    auto disable_sandbox = browser_options.disable_sandbox;
++#endif
++    if (disable_sandbox == DisableSandbox::Yes)
+         arguments.append("--disable-sandbox"sv);
+     else
+         launch_sandbox = TRY(Sandbox::prepare_launch(sandbox_policy));
+@@ -262,7 +268,7 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
+ #if defined(AK_OS_LINUX)
+         Core::Handle crash_report_child_handle;
+ #endif
+-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
++#if (defined(AK_OS_MACOS) && !defined(AK_OS_IOS)) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
+         if (WebView::Application::web_content_options().is_test_mode == IsTestMode::No) {
+             auto report = CrashReport::create(process_type);
+             if (report.is_error()) {
+diff --git a/Libraries/LibWebView/MediaSessionPlatformBackendMacOS.mm b/Libraries/LibWebView/MediaSessionPlatformBackendMacOS.mm
+index bcb6118b3471f64b3e97a95c4c40e11285779234..db7ea1ee14a86b8e15621bebeab36508e31c9c8e 100644
+--- a/Libraries/LibWebView/MediaSessionPlatformBackendMacOS.mm
++++ b/Libraries/LibWebView/MediaSessionPlatformBackendMacOS.mm
+@@ -10,7 +10,12 @@
+ #include <LibWebView/StringConversionsMacOS.h>
+ #include <math.h>
+ 
+-#import <AppKit/AppKit.h>
++#if defined(AK_OS_IOS)
++#    import <UIKit/UIKit.h>
++#    define NSImage UIImage
++#else
++#    import <AppKit/AppKit.h>
++#endif
+ #import <MediaPlayer/MediaPlayer.h>
+ 
+ @interface LadybirdMediaSessionCommandTarget : NSObject
+@@ -125,7 +130,11 @@ - (MPRemoteCommandHandlerStatus)handleCommandOnMainThread:(MPRemoteCommandEvent*
+     if (!image)
+         return nil;
+     ScopeGuard release_image = [&] { CGImageRelease(image); };
++#if defined(AK_OS_IOS)
++    return [[UIImage alloc] initWithCGImage:image];
++#else
+     return [[NSImage alloc] initWithCGImage:image size:NSMakeSize(bitmap.width(), bitmap.height())];
++#endif
+ }
+ 
+ MediaSessionPlatformBackendMacOS::MediaSessionPlatformBackendMacOS()
+diff --git a/Libraries/LibWebView/Process.cpp b/Libraries/LibWebView/Process.cpp
+index 191cc57227d6b6999173598c402d8439db571422..4ace730f18227b2d808e3d9416989e58463f4092 100644
+--- a/Libraries/LibWebView/Process.cpp
++++ b/Libraries/LibWebView/Process.cpp
+@@ -29,7 +29,9 @@
+ 
+ #if defined(AK_OS_MACOS)
+ #    include <LibIPC/TransportBootstrapMach.h>
+-#    include <LibWebView/ProcessReaper.h>
++#    if !defined(AK_OS_IOS)
++#        include <LibWebView/ProcessReaper.h>
++#    endif
+ #    include <LibWebView/Utilities.h>
+ #endif
+ 
+@@ -284,7 +286,12 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
+     return environment;
+ }
+ 
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_IOS)
++// Helpers run inside this process on iOS (see ios/app/InProcess.h), so they never outlive it.
++static void watch_with_process_reaper(pid_t)
++{
++}
++#elif defined(AK_OS_MACOS)
+ // The kernel does not kill our helpers when we exit or die on macOS, so the ProcessReaper helper does it for us.
+ static void watch_with_process_reaper(pid_t pid)
+ {
+@@ -452,7 +459,19 @@ ErrorOr<Process::ProcessAndOutputCapture> Process::spawn_process(ProcessType typ
+ #endif
+     } };
+ 
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_IOS)
++    // The helper is in this task, so it takes the ports by their names instead of asking a bootstrap server for them.
++    auto ports = helper_end.take_startup_ports();
++    Vector<ByteString> arguments_with_ports;
++    for (auto const& argument : spawn_options.arguments)
++        arguments_with_ports.append(argument);
++    arguments_with_ports.append("--mach-server-name"sv);
++    arguments_with_ports.append(ByteString::formatted("inprocess:{}:{}", ports.receive_right.port(), ports.send_right.port()));
++    spawn_options.arguments = arguments_with_ports;
++    process = TRY(Core::Process::spawn(spawn_options));
++    (void)ports.receive_right.release();
++    (void)ports.send_right.release();
++#elif defined(AK_OS_MACOS)
+     MutexLocker child_registration_locker(Application::transport_bootstrap_server().child_registration_lock());
+     process = TRY(Core::Process::spawn(spawn_options));
+     watch_with_process_reaper(process->pid());
+diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
+index 826125962b95c9b0200a468e9a8dae981de15dda..5c50b7b953c3b67a22e87ab831f9ad2858efb3a0 100644
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -6441,8 +6441,15 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason
+     if (Core::EventLoop::current().was_exit_requested())
+         return;
+ 
++    auto can_respawn = true;
++#if defined(AK_OS_IOS)
++    // NB: A process that cannot start, as when the address space of the app is full, would be started again forever.
++    can_respawn = ++m_crash_count < max_reasonable_crash_count;
++    m_repeated_crash_timer->restart();
++#endif
++
+     // Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
+-    if (!respawn_web_content_process_after_crash()) {
++    if (!can_respawn || !respawn_web_content_process_after_crash()) {
+         if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
+             Application::the().cancel_screenshot(*request_id);
+         if (auto pending_screenshot = move(m_pending_screenshot))

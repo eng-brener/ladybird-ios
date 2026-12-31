@@ -1,0 +1,65 @@
+diff --git a/Libraries/LibIPC/CMakeLists.txt b/Libraries/LibIPC/CMakeLists.txt
+index 94335f24e28473e608868073000ed9182d8c0914..214a1dec2ec34ae3c599ccf959570e6e7c1a60d2 100644
+--- a/Libraries/LibIPC/CMakeLists.txt
++++ b/Libraries/LibIPC/CMakeLists.txt
+@@ -18,11 +18,11 @@ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES
+ list(APPEND SOURCES Transport.cpp)
+ 
+ if (APPLE)
+-    list(APPEND SOURCES AttachmentMachPort.cpp)
++    list(APPEND SOURCES
++        AttachmentMachPort.cpp
++        TransportBootstrapMach.cpp)
+     if (NOT IOS)
+-        list(APPEND SOURCES
+-            MachBootstrapListener.cpp
+-            TransportBootstrapMach.cpp)
++        list(APPEND SOURCES MachBootstrapListener.cpp)
+     endif()
+ elseif (UNIX)
+     list(APPEND SOURCES Attachment.cpp)
+diff --git a/Libraries/LibIPC/Rust/src/startup_transport.rs b/Libraries/LibIPC/Rust/src/startup_transport.rs
+index 484090d95a4d06c1c828d316db2ba31357a6cc59..1d755d0b867a3dc6d4f946021494d88d1816eb9e 100644
+--- a/Libraries/LibIPC/Rust/src/startup_transport.rs
++++ b/Libraries/LibIPC/Rust/src/startup_transport.rs
+@@ -95,6 +95,19 @@ pub fn take_over_startup_transport(server_name: &str) -> Result<Transport, Strin
+     if server_name.is_empty() {
+         return Err("no --mach-server-name was given".to_owned());
+     }
++    // See WebView::Process::spawn_process().
++    #[cfg(target_os = "ios")]
++    if let Some(ports) = server_name.strip_prefix("inprocess:") {
++        let (receive_right, send_right) = ports
++            .split_once(':')
++            .and_then(|(receive, send)| Some((receive.parse().ok()?, send.parse().ok()?)))
++            .ok_or_else(|| "malformed in-process startup ports".to_owned())?;
++        return Transport::new(
++            mach::MachPort::adopt(receive_right, mach::PortRight::Receive),
++            mach::MachPort::adopt(send_right, mach::PortRight::Send),
++        )
++        .map_err(|error| format!("could not start the transport: {error}"));
++    }
+     let server_port = mach::look_up_from_bootstrap_server(server_name)
+         .map_err(|error| format!("could not look up Mach server '{server_name}': {error}"))?;
+     let (receive_right, send_right) =
+diff --git a/Libraries/LibIPC/TransportBootstrapMach.cpp b/Libraries/LibIPC/TransportBootstrapMach.cpp
+index 6830a154f17808e27f7de4187cc5a2a2b58911dd..2c7f9ad483446d3921dc7b25add56b7080390746 100644
+--- a/Libraries/LibIPC/TransportBootstrapMach.cpp
++++ b/Libraries/LibIPC/TransportBootstrapMach.cpp
+@@ -41,6 +41,16 @@ ErrorOr<TransportBootstrapMachPorts> bootstrap_transport_from_server_port(Core::
+ 
+ ErrorOr<TransportBootstrapMachPorts> bootstrap_transport_from_mach_server(StringView server_name)
+ {
++#if defined(AK_OS_IOS)
++    // See WebView::Process::spawn_process().
++    if (auto parts = server_name.split_view(':'); parts.size() == 3 && parts[0] == "inprocess"sv) {
++        auto receive_right = parts[1].to_number<u32>();
++        auto send_right = parts[2].to_number<u32>();
++        if (!receive_right.has_value() || !send_right.has_value())
++            return Error::from_string_literal("Malformed in-process startup ports");
++        return adopt_transport_ports(*receive_right, *send_right);
++    }
++#endif
+     auto server_port = TRY(Core::MachPort::look_up_from_bootstrap_server(ByteString { server_name }));
+     return bootstrap_transport_from_server_port(server_port);
+ }

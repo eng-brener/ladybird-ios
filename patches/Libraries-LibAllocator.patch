@@ -1,0 +1,45 @@
+diff --git a/Libraries/LibAllocator/src/heap.rs b/Libraries/LibAllocator/src/heap.rs
+index 355d7a72cf0daf9a3a730cfe9766c961c2fc8ec9..b8a4d00757b74e1933bb37e88eac268687e95928 100644
+--- a/Libraries/LibAllocator/src/heap.rs
++++ b/Libraries/LibAllocator/src/heap.rs
+@@ -37,7 +37,13 @@ impl Layout {
+     const MIN: Self = Self {
+         slab_stride: 2 * bins::SLAB_SIZE,
+     };
+-    const MAX: Self = Self { slab_stride: 1 << 30 };
++    // NB: An iOS app has little address space, and a heap in it for itself, for every tab and for every service.
++    const MAX: Self = Self {
++        slab_stride: if cfg!(target_os = "ios") { 1 << 25 } else { 1 << 30 },
++    };
++    // The smallest heap that is of use. A smaller one is only for where not even this fits.
++    #[cfg(target_os = "ios")]
++    const USEFUL: Self = Self { slab_stride: 1 << 23 };
+ 
+     const fn run_stride(self) -> usize {
+         4 * self.slab_stride
+@@ -107,6 +113,11 @@ impl Layout {
+                 // In a constrained address space, leave seven eighths for
+                 // other mappings such as GC regions and parser work areas.
+                 // Bound the temporary probe to twice the largest heap.
++                #[cfg(target_os = "ios")]
++                if self.slab_stride <= Self::USEFUL.slab_stride || os::can_reserve(2 * length) {
++                    return Some((base, self));
++                }
++                #[cfg(not(target_os = "ios"))]
+                 if os::can_reserve((7 * length).min(2 * Self::MAX.length())) {
+                     return Some((base, self));
+                 }
+diff --git a/Libraries/LibAllocator/src/heap/os.rs b/Libraries/LibAllocator/src/heap/os.rs
+index ca35f75d8c04c6f4abcae6a09c6fd794c17840f5..f5a959188ce271f71aa158492ddc891cfa48f5a9 100644
+--- a/Libraries/LibAllocator/src/heap/os.rs
++++ b/Libraries/LibAllocator/src/heap/os.rs
+@@ -138,7 +138,8 @@ pub(super) fn can_reserve(length: usize) -> bool {
+         rlim_max: 0,
+     };
+     // SAFETY: getrlimit writes to a local.
+-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut limit) } == 0 && limit.rlim_cur == libc::RLIM_INFINITY {
++    // NB: iOS limits the address space of an app without telling so here.
++    if !cfg!(target_os = "ios") && unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut limit) } == 0 && limit.rlim_cur == libc::RLIM_INFINITY {
+         return true;
+     }
+     let base = map_anonymous(null_mut(), length, libc::PROT_NONE);

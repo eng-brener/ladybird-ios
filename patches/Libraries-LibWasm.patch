@@ -1,0 +1,104 @@
+diff --git a/Libraries/LibWasm/Engine/src/runtime/jit.rs b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+index c28827c1e4261333e0e597d82d68787e9a4161ad..5150fdf496e1b0abc3428e3b5ed0faa16c6d8338 100644
+--- a/Libraries/LibWasm/Engine/src/runtime/jit.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+@@ -77,7 +77,7 @@ pub fn options() -> Options {
+     static OPTIONS: OnceLock<Options> = OnceLock::new();
+     *OPTIONS.get_or_init(|| {
+         let mut options = Options {
+-            enabled: true,
++            enabled: !cfg!(target_os = "ios"),
+             threshold: DEFAULT_THRESHOLD,
+             ..Options::default()
+         };
+@@ -940,13 +940,18 @@ mod native {
+         // NB: On macOS, switching the thread's view of the code cannot fail.
+         #[cfg_attr(target_vendor = "apple", allow(clippy::unnecessary_wraps))]
+         fn add(&mut self, code: &[u8]) -> Option<u64> {
++            #[cfg(target_os = "macos")]
++            use libc::pthread_jit_write_protect_np;
++            // NB: iOS does not have this, and nothing is compiled there. See options().
++            #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
++            unsafe fn pthread_jit_write_protect_np(_enabled: libc::c_int) {}
+             let start = self.used.next_multiple_of(CODE_ALIGNMENT);
+             debug_assert!(start + code.len() <= self.size);
+             #[cfg(target_vendor = "apple")]
+             unsafe {
+-                libc::pthread_jit_write_protect_np(0);
++                pthread_jit_write_protect_np(0);
+                 std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.add(start), code.len());
+-                libc::pthread_jit_write_protect_np(1);
++                pthread_jit_write_protect_np(1);
+                 libwasm_jit::runtime::flush_instruction_cache(self.base as usize + start, code.len());
+             }
+             #[cfg(windows)]
+diff --git a/Libraries/LibWasm/Engine/src/runtime/memory.rs b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+index 22e70f8d83d53bdedc8e9b0725447d89be9d7ca3..29671d3e0e8e4c80ea95313014bcdcfb81b9949e 100644
+--- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+@@ -55,13 +55,47 @@ enum Backing {
+ }
+ 
+ impl Reservation {
+-    /// A reservation for a memory of the type, with nothing committed.
++    /// iOS has little address space, so a memory reserves what it may grow to if there is room, and else less. Growing
++    /// it further than that fails, as it may on any system.
++    #[cfg(target_os = "ios")]
+     fn new(ty: MemoryType, heap: &super::heap::Heap) -> Option<Self> {
++        const LARGEST_RESERVATION_PAGES: u64 = (512 << 20) / PAGE_SIZE;
++        let mut pages = ty
++            .limits
++            .max
++            .unwrap_or(LARGEST_RESERVATION_PAGES)
++            .min(LARGEST_RESERVATION_PAGES)
++            .max(ty.limits.min);
++        loop {
++            let mut limited = ty;
++            limited.limits.max = Some(pages);
++            if let Some(reservation) = Self::with_limits_of(limited, heap) {
++                return Some(reservation);
++            }
++            if pages <= ty.limits.min {
++                return None;
++            }
++            pages = (pages / 2).max(ty.limits.min);
++        }
++    }
++
++    #[cfg(not(target_os = "ios"))]
++    fn new(ty: MemoryType, heap: &super::heap::Heap) -> Option<Self> {
++        Self::with_limits_of(ty, heap)
++    }
++
++    /// A reservation for a memory of the type, with nothing committed.
++    fn with_limits_of(ty: MemoryType, heap: &super::heap::Heap) -> Option<Self> {
+         let (maximum_pages, capacity, guard_size) = match ty.limits.address_type {
+             AddressType::I32 => {
+                 let maximum_pages = ty.limits.max.unwrap_or(MEMORY32_MAX_PAGES).min(MEMORY32_MAX_PAGES);
+                 let capacity = maximum_pages * PAGE_SIZE;
+-                (maximum_pages, capacity, GUARDED_RESERVATION_SIZE - capacity)
++                // NB: Every access is checked on iOS, so there it needs no guard pages (see the validator).
++                #[cfg(target_os = "ios")]
++                let (capacity, guard_size) = (capacity.max(PAGE_SIZE), 0);
++                #[cfg(not(target_os = "ios"))]
++                let guard_size = GUARDED_RESERVATION_SIZE - capacity;
++                (maximum_pages, capacity, guard_size)
+             }
+             AddressType::I64 => {
+                 let maximum_pages = ty.limits.max.unwrap_or(MEMORY64_MAX_PAGES).min(MEMORY64_MAX_PAGES);
+diff --git a/Libraries/LibWasm/Module/src/validator.rs b/Libraries/LibWasm/Module/src/validator.rs
+index 7b641ba774cd0e8c4a6a13beede9e9d1a02cbbbe..77a420b246d3593e5b93d29f15e9cf378161dafc 100644
+--- a/Libraries/LibWasm/Module/src/validator.rs
++++ b/Libraries/LibWasm/Module/src/validator.rs
+@@ -703,8 +703,9 @@ impl FunctionValidator<'_> {
+         self.checked_access = None;
+         // The plain handlers only decode `align offset` with a one-byte alignment, for memory 0 as a memory32 (see
+         // rule 1 in quickening.rs). Every other encoding, even of the same access, becomes a checked access.
+-        let is_plain =
+-            memory_bytes.is_none() && alignment_end - alignment_start == 1 && address_type == AddressType::I32;
++        // NB: iOS has no address space for the guard pages that the plain handlers rely on, so every access is checked.
++        let is_plain = !cfg!(target_os = "ios")
++            && memory_bytes.is_none() && alignment_end - alignment_start == 1 && address_type == AddressType::I32;
+         if !is_plain {
+             if is_core_access {
+                 self.rewrites.push(crate::quickening::checked_access(

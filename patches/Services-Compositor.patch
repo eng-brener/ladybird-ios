@@ -1,0 +1,35 @@
+diff --git a/Services/Compositor/VSyncScheduler.cpp b/Services/Compositor/VSyncScheduler.cpp
+index 2fbc7a4c71c20e071490c3bca4e9608da7627298..ae16a5da947736825cc5320662b4f744a7c7339c 100644
+--- a/Services/Compositor/VSyncScheduler.cpp
++++ b/Services/Compositor/VSyncScheduler.cpp
+@@ -10,7 +10,7 @@
+ #include <Compositor/VSyncScheduler.h>
+ #include <LibCore/Timer.h>
+ 
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+ #    include <AK/Atomic.h>
+ #    include <AK/AtomicRefCounted.h>
+ #    include <AK/NonnullRefPtr.h>
+@@ -132,7 +132,7 @@ private:
+     Optional<MonotonicTime> m_next_tick_time;
+ };
+ 
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+ 
+ static constexpr int display_link_idle_stop_delay_ms = 250;
+ 
+diff --git a/Services/Compositor/main.cpp b/Services/Compositor/main.cpp
+index 62066867575e87ebb4c12cdde091a9c21d9a7355..0bea1ba431381a1cc14f0228095b4542ea97793d 100644
+--- a/Services/Compositor/main.cpp
++++ b/Services/Compositor/main.cpp
+@@ -156,7 +156,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+ #endif
+ 
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+     if (auto result = Core::Platform::drain_main_dispatch_queue_in_event_loop(); result.is_error())
+         warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());
+ #endif

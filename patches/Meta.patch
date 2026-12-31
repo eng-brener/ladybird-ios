@@ -1,0 +1,268 @@
+diff --git a/Meta/CMake/audio.cmake b/Meta/CMake/audio.cmake
+index 2fa79829ad696aa129ae08e74c45b1a89cce4180..b96318abcd16c9bd518a22ffeb5483a070dc9ebe 100644
+--- a/Meta/CMake/audio.cmake
++++ b/Meta/CMake/audio.cmake
+@@ -1,7 +1,7 @@
+ include_guard()
+ 
+ # Audio backend -- how we output audio to the speakers.
+-if (APPLE AND NOT IOS)
++if (APPLE)
+     set(LADYBIRD_AUDIO_BACKEND "AUDIO_UNIT")
+     return()
+ elseif (NOT WIN32)
+diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
+index 3b044a6937a053a39bb8878dfdbc02159a792220..aa3659f9de60466afb60a6b513fbaa9d5c9629f0 100644
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -4,7 +4,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/find_program.cmake")
+ 
+ find_package(PkgConfig REQUIRED)
+ 
+-if (NOT WIN32 AND NOT ANDROID)
++if (NOT WIN32 AND NOT ANDROID AND NOT IOS)
+     pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
+ endif()
+ 
+@@ -201,7 +201,7 @@ else()
+     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
+ endif()
+ 
+-if (ENABLE_GUI_TARGETS AND NOT ANDROID)
++if (ENABLE_GUI_TARGETS AND NOT ANDROID AND NOT IOS)
+     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+     if (LINUX)
+         list(APPEND LADYBIRD_QT_COMPONENTS DBus)
+diff --git a/Meta/CMake/compile_options.cmake b/Meta/CMake/compile_options.cmake
+index 53f22caaa4e9747ba2ebfe14a26305040d63036b..b2994f93461310dbc5dc9d78cbab3c2ea35c2afb 100644
+--- a/Meta/CMake/compile_options.cmake
++++ b/Meta/CMake/compile_options.cmake
+@@ -115,7 +115,9 @@ add_cxx_compile_options(-Wno-unknown-warning-option)
+ add_cxx_compile_options(-Wno-unused-command-line-argument)
+ add_cxx_only_compile_options(-Wno-user-defined-literals)
+ 
+-add_cxx_compile_options(-Werror)
++if (NOT IOS)
++    add_cxx_compile_options(-Werror)
++endif()
+ 
+ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+     add_cxx_compile_options(-Wpadded-bitfield)
+@@ -248,7 +250,9 @@ if (LINUX)
+ endif()
+ 
+ if (APPLE)
+-    list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
++    if (NOT IOS)
++        list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
++    endif()
+     add_cxx_link_options(LINKER:-dead_strip)
+ 
+     # The debug info of LTO code lives in the objects the linker generates, which it deletes after linking unless told
+diff --git a/Meta/CMake/ladybird_helper_processes.cmake b/Meta/CMake/ladybird_helper_processes.cmake
+index 050bfbbcfda0c8cec03a16a2d565a4d0f1ed75a5..b31b9567c4a59baaeaa2dea11002b945fffc0e4d 100644
+--- a/Meta/CMake/ladybird_helper_processes.cmake
++++ b/Meta/CMake/ladybird_helper_processes.cmake
+@@ -19,7 +19,7 @@ if (LINUX)
+ endif()
+ 
+ # Kills the helpers when the Browser is gone, which the kernel cannot do on macOS.
+-if (APPLE)
++if (APPLE AND NOT IOS)
+     list(APPEND ladybird_helper_processes ProcessReaper)
+ endif()
+ 
+diff --git a/Meta/CMake/lgpl-libraries.txt b/Meta/CMake/lgpl-libraries.txt
+index 6973df138351acb7b35a04cfa86134c2ae0891fa..680594351436a9e9daf821846eb86e59297a1afa 100644
+--- a/Meta/CMake/lgpl-libraries.txt
++++ b/Meta/CMake/lgpl-libraries.txt
+@@ -3,6 +3,7 @@
+ ffmpeg
+ gettext-libintl
+ libdwarf
++libiconv
+ libidn2
+ libunistring
+ qtbase
+diff --git a/Meta/CMake/rust_crate.cmake b/Meta/CMake/rust_crate.cmake
+index e1cd96eed97b2d99456029c975cc44bb781d8a65..6c8c5eb1aa3dc361de23e48e2991a09f568af286 100644
+--- a/Meta/CMake/rust_crate.cmake
++++ b/Meta/CMake/rust_crate.cmake
+@@ -54,6 +54,10 @@ endif()
+ 
+ # The binaries of build_rust_binary() link none of the instrumented C++ code, and rustc keeps all of the code of an
+ # instrumented binary, which then names the C++ symbols that WITHOUT_UNREACHED_CXX_SYMBOLS leaves out.
++if (IOS)
++    # What only the JIT compiler or macOS uses is unused here, which is no reason to stop.
++    list(REMOVE_ITEM RUSTC_TARGET_FLAGS -Dwarnings)
++endif()
+ list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_BINARY_TARGET_FLAGS)
+ list(APPEND RUSTC_TARGET_FLAGS ${RUSTC_TARGET_PGO_FLAGS})
+ list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
+@@ -969,6 +973,14 @@ function(_rust_crate_common_setup)
+ 
+     set(manifest_path "${CMAKE_CURRENT_SOURCE_DIR}/${ARG_MANIFEST_PATH}")
+ 
++    # The binaries are tools of the build. The other ones here are for what is being built.
++    set(for_build_machine OFF)
++    if (IOS AND ARG_BINARY)
++        set(for_build_machine ON)
++        set(RUST_TARGET_TRIPLE "aarch64-apple-darwin")
++        set(rust_simdutf_library "${VCPKG_INSTALLED_DIR}/${VCPKG_HOST_TRIPLET}/lib/libsimdutf.a")
++    endif()
++
+     # Find the workspace Cargo.lock to track as a dependency.
+     get_filename_component(workspace_dir "${manifest_path}" DIRECTORY)
+     while(NOT EXISTS "${workspace_dir}/Cargo.lock")
+@@ -1070,11 +1082,18 @@ function(_rust_crate_common_setup)
+         )
+     endif()
+ 
+-    if (APPLE AND CMAKE_OSX_SYSROOT)
++    if (for_build_machine)
++        execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE build_machine_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
++        list(APPEND cargo_env "SDKROOT=${build_machine_sdk}")
++    elseif (APPLE AND CMAKE_OSX_SYSROOT)
+         list(APPEND cargo_env "SDKROOT=${CMAKE_OSX_SYSROOT}")
+     endif()
+-    if (APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+-        list(APPEND cargo_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++    if (APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND NOT for_build_machine)
++        if (IOS)
++            list(APPEND cargo_env "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++        else()
++            list(APPEND cargo_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++        endif()
+     endif()
+ 
+     set(cargo_common_flags
+diff --git a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
+index fdfdc35df52a2a4f6afb6adc9e81afa1fcf903f3..fe9596f814f5d7e9170d7200c6985bcfeaac2b63 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
+@@ -1,18 +1,35 @@
+ find_package(ZLIB REQUIRED)
+ 
+-list(APPEND ANGLE_SOURCES
+-    ${libangle_gpu_info_util_mac_sources}
+-    ${libangle_gpu_info_util_sources}
+-    ${libangle_mac_sources}
+-)
++if(IOS)
++    list(APPEND ANGLE_SOURCES
++        ${libangle_gpu_info_util_ios_sources}
++        ${libangle_gpu_info_util_sources}
++        ${libangle_mac_sources}
++    )
++else()
++    list(APPEND ANGLE_SOURCES
++        ${libangle_gpu_info_util_mac_sources}
++        ${libangle_gpu_info_util_sources}
++        ${libangle_mac_sources}
++    )
++endif()
+ 
+-list(APPEND ANGLEGLESv2_LIBRARIES
+-    "-framework CoreGraphics"
+-    "-framework Foundation"
+-    "-framework IOKit"
+-    "-framework IOSurface"
+-    "-framework Quartz"
+-)
++if(IOS)
++    list(APPEND ANGLEGLESv2_LIBRARIES
++        "-framework CoreGraphics"
++        "-framework Foundation"
++        "-framework IOSurface"
++        "-framework QuartzCore"
++    )
++else()
++    list(APPEND ANGLEGLESv2_LIBRARIES
++        "-framework CoreGraphics"
++        "-framework Foundation"
++        "-framework IOKit"
++        "-framework IOSurface"
++        "-framework Quartz"
++    )
++endif()
+ 
+ # Metal backend
+ if(USE_METAL)
+diff --git a/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
+index 3b8a99144e016acda53ef282e66d85ae0d7c261c..f0cb9a7e7909cd2ce7907d4e21abc75931553214 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
+@@ -23,7 +23,7 @@ if (VCPKG_TARGET_IS_WINDOWS OR VCPKG_TARGET_IS_UWP)
+   if (NOT VCPKG_TARGET_IS_MINGW)
+     set(ANGLE_USE_D3D11_COMPOSITOR_NATIVE_WINDOW "ON")
+   endif()
+-elseif (VCPKG_TARGET_IS_OSX)
++elseif (VCPKG_TARGET_IS_OSX OR VCPKG_TARGET_IS_IOS)
+   set(ANGLE_BUILDSYSTEM_PORT "Mac")
+ elseif (VCPKG_TARGET_IS_LINUX)
+   set(ANGLE_BUILDSYSTEM_PORT "Linux")
+diff --git a/Meta/CMake/vcpkg/overlay-ports/icu/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/icu/portfile.cmake
+index 24084a72d10d2e052b4616ad0be4dc4d209cef8c..5013b607474a7fe821cd1691a78f4ee5930f683a 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/icu/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/icu/portfile.cmake
+@@ -30,6 +30,8 @@ vcpkg_list(SET BUILD_OPTIONS)
+ if(VCPKG_TARGET_IS_EMSCRIPTEN)
+     vcpkg_list(APPEND CONFIGURE_OPTIONS --disable-extras icu_cv_host_frag=mh-linux)
+     vcpkg_list(APPEND BUILD_OPTIONS "\"PKGDATA_OPTS=--without-assembly -O ../data/icupkg.inc\"")
++elseif(VCPKG_TARGET_IS_IOS)
++    vcpkg_list(APPEND CONFIGURE_OPTIONS --disable-extras icu_cv_host_frag=mh-darwin)
+ elseif(VCPKG_TARGET_IS_UWP)
+     vcpkg_list(APPEND CONFIGURE_OPTIONS --disable-extras ac_cv_func_tzset=no ac_cv_func__tzset=no)
+     string(APPEND VCPKG_C_FLAGS " -DU_PLATFORM_HAS_WINUWP_API=1")
+diff --git a/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
+index 9524783c98f01ce221ca8f67533f8b5093b51af6..27aef230318f9e8a62579929e39eebe5980386a7 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
+@@ -27,6 +27,12 @@ if(RUNTIME_OPTIONS STREQUAL "")
+     message(FATAL_ERROR "At least one of libidn2 and libicu should be selected.")
+ endif()
+ 
++if(VCPKG_TARGET_IS_IOS)
++    # vcpkg names no compiler for the build machine, which this runs a program of only to know the date of the copyright.
++    vcpkg_replace_string("${SOURCE_PATH}/meson.build" "build_cc = meson.get_compiler('c', native : true)" "")
++    vcpkg_replace_string("${SOURCE_PATH}/meson.build" "copyright_cmd = build_cc.run(copyright_prog)" "copyright_cmd = run_command('date', '+%B %Y', check : true)")
++endif()
++
+ vcpkg_configure_meson(
+     SOURCE_PATH "${SOURCE_PATH}"
+     OPTIONS
+diff --git a/Meta/CMake/vcpkg/overlay-ports/libvpx/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/libvpx/portfile.cmake
+index ef1efa2a8a207c507bf582f37553f698e9dd78cc..a3a2a7e42ac93de0275926d65ae9a9dd37cbd077 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/libvpx/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/libvpx/portfile.cmake
+@@ -258,6 +258,12 @@ else()
+             set(LIBVPX_TARGET "${LIBVPX_TARGET_ARCH}-darwin17-gcc") # enable latest CPU instructions for best performance and less CPU usage on MacOS
+         endif()
+     elseif(VCPKG_TARGET_IS_IOS)
++        # libvpx knows of no simulator on ARM.
++        if(VCPKG_OSX_SYSROOT MATCHES "simulator")
++            vcpkg_replace_string("${SOURCE_PATH}/build/make/configure.sh" "sdk_path iphoneos" "sdk_path iphonesimulator")
++            vcpkg_replace_string("${SOURCE_PATH}/build/make/configure.sh" "-miphoneos-version-min=" "-mios-simulator-version-min=")
++        endif()
++        vcpkg_replace_string("${SOURCE_PATH}/build/make/configure.sh" "IOS_VERSION_MIN=\"7.0\"" "IOS_VERSION_MIN=\"${VCPKG_OSX_DEPLOYMENT_TARGET}\"")
+         if(VCPKG_TARGET_ARCHITECTURE STREQUAL arm)
+             set(LIBVPX_TARGET "armv7-darwin-gcc")
+         elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL arm64)
+diff --git a/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
+index 970b9c3a1a958500951dc6e29efe96273900d5aa..7786250f9b69194d63011815e47af6499c384d8a 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
+@@ -125,7 +125,12 @@ vcpkg_list(SET SKIA_TARGETS :skia :modules)
+ if(VCPKG_TARGET_IS_ANDROID)
+     string(APPEND OPTIONS " target_os=\"android\"")
+ elseif(VCPKG_TARGET_IS_IOS)
+-    string(APPEND OPTIONS " target_os=\"ios\"")
++    string(APPEND OPTIONS " target_os=\"ios\" ios_min_target=\"${VCPKG_OSX_DEPLOYMENT_TARGET}\"")
++    if(VCPKG_OSX_SYSROOT MATCHES "simulator")
++        string(APPEND OPTIONS " ios_use_simulator=true")
++    else()
++        string(APPEND OPTIONS " ios_use_simulator=false")
++    endif()
+ elseif(VCPKG_TARGET_IS_EMSCRIPTEN)
+     string(APPEND OPTIONS " target_os=\"wasm\"")
+ elseif(VCPKG_TARGET_IS_WINDOWS)

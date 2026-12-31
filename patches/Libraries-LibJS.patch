@@ -1,0 +1,63 @@
+diff --git a/Libraries/LibJS/Flap/tests/interpreter-layout.conf b/Libraries/LibJS/Flap/tests/interpreter-layout.conf
+index 128bfa6d3b9ced489b084c2234f20444526a8b06..00d60c31cd9719b06e6d0da08d6091c57bda2061 100644
+--- a/Libraries/LibJS/Flap/tests/interpreter-layout.conf
++++ b/Libraries/LibJS/Flap/tests/interpreter-layout.conf
+@@ -262,7 +262,7 @@ const VM_CARD_TABLE = 80
+ const VM_NATIVE_FUNCTION_TABLE_DATA = 88
+ const VM_BREAKPOINT_CONTROLLER = 96
+ field VM.primitive_storage_cage_base u64 VM_PRIMITIVE_STORAGE_CAGE_BASE nonnull scalar
+-field VM.heap_region_base u64 VM_HEAP_REGION_BASE nonnull scalar
++field VM.heap_region_base u64 VM_HEAP_REGION_BASE nullable scalar
+ field VM.card_table u64 VM_CARD_TABLE nonnull scalar
+ field VM.native_function_table Sequence<NativeFunctionTableEntry> VM_NATIVE_FUNCTION_TABLE_DATA nonnull scalar
+ const VM_DISPATCH_TABLES = 144
+diff --git a/Libraries/LibJS/Rust/build.rs b/Libraries/LibJS/Rust/build.rs
+index 357da2fa7eccbc1f7d6b63c7cf6833ef5171c943..75305391e9d9e20984c8b263c06d9f79a33b3970 100644
+--- a/Libraries/LibJS/Rust/build.rs
++++ b/Libraries/LibJS/Rust/build.rs
+@@ -292,7 +292,10 @@ fn interpreter_compiler(target: &Target, profiling: bool) -> flapc::Compiler {
+             architecture: target.architecture,
+             object_format: target.object_format,
+         },
+-        has_jscvt: target.is_apple && matches!(target.architecture, flapc::Architecture::Aarch64),
++        // NB: Not every device that iOS runs on has the instruction.
++        has_jscvt: target.is_apple
++            && env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos")
++            && matches!(target.architecture, flapc::Architecture::Aarch64),
+         has_lzcnt: false,
+         has_bmi1: false,
+         has_lse: false,
+diff --git a/Libraries/LibJS/Rust/generate/layout_table.rs b/Libraries/LibJS/Rust/generate/layout_table.rs
+index 9fa60fbad2ed731744704b1da45154c515abbba7..0522a6abbbebd679aab77c4489a8394308bf21a0 100644
+--- a/Libraries/LibJS/Rust/generate/layout_table.rs
++++ b/Libraries/LibJS/Rust/generate/layout_table.rs
+@@ -451,7 +451,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
+     offset!(w, "VM_NATIVE_FUNCTION_TABLE_DATA", VmHead, native_function_table_data);
+     offset!(w, "VM_BREAKPOINT_CONTROLLER", VmHead, debugger);
+     w.line("field VM.primitive_storage_cage_base u64 VM_PRIMITIVE_STORAGE_CAGE_BASE nonnull scalar");
+-    w.line("field VM.heap_region_base u64 VM_HEAP_REGION_BASE nonnull scalar");
++    w.line("field VM.heap_region_base u64 VM_HEAP_REGION_BASE nullable scalar");
+     w.line("field VM.card_table u64 VM_CARD_TABLE nonnull scalar");
+     w.line("field VM.native_function_table Sequence<NativeFunctionTableEntry> VM_NATIVE_FUNCTION_TABLE_DATA nonnull scalar");
+     offset!(w, "VM_DISPATCH_TABLES", VmHead, dispatch_tables);
+diff --git a/Libraries/LibJS/Rust/src/gc/class.rs b/Libraries/LibJS/Rust/src/gc/class.rs
+index 737bdfee34455fcf6f83ea32afec97f363318b27..5982c5d14cac2c02dadf9eb14e716c59142c7151 100644
+--- a/Libraries/LibJS/Rust/src/gc/class.rs
++++ b/Libraries/LibJS/Rust/src/gc/class.rs
+@@ -545,6 +545,16 @@ impl<T: GcCell> crate::layout::cell::Gc<T> {
+ }
+ 
+ /// Whether `address` is in the region LibGC allocates every cell in, which has no cells before it is set up.
++#[cfg(target_os = "ios")]
++pub(crate) fn is_in_heap_region(address: usize) -> bool {
++    unsafe extern "C" {
++        safe fn rust_gc_is_in_heap_region(address: usize) -> bool;
++    }
++    rust_gc_is_in_heap_region(address)
++}
++
++/// Whether `address` is in the region LibGC allocates every cell in, which has no cells before it is set up.
++#[cfg(not(target_os = "ios"))]
+ pub(crate) fn is_in_heap_region(address: usize) -> bool {
+     let base = crate::layout_forward::heap_region_base();
+     base != 0 && address.wrapping_sub(base) as u64 <= crate::build_configuration::HEAP_REGION_OFFSET_MASK
