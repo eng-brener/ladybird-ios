@@ -47,6 +47,8 @@ if [ "$SDK" = iphoneos ]; then
   cp -R "$BUILD/Ladybird.app" "$STAGE/Payload/"
   find "$STAGE/Payload" \( -name '*.dylib' -o -name Ladybird -type f \) -exec strip -x {} \; 2>/dev/null
   find "$STAGE/Payload" \( -name '*.dylib' -o -name Ladybird -type f \) -exec codesign --remove-signature {} \; 2>/dev/null || true
+  # NB: Only an unsigned binary can be changed.
+  python3 "$ROOT/scripts/erase-paths.py" "$STAGE/Payload" "$ROOT" "$HOME" "${CARGO_HOME:-$HOME/.cargo}"
   IPA="$ROOT/dist/Ladybird-$VERSION-unsigned.ipa"
   rm -f "$IPA"; (cd "$STAGE" && zip -qry "$IPA" Payload)
   echo "$IPA"

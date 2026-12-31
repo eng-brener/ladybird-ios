@@ -18,6 +18,28 @@ index 94335f24e28473e608868073000ed9182d8c0914..214a1dec2ec34ae3c599ccf959570e6e
      endif()
  elseif (UNIX)
      list(APPEND SOURCES Attachment.cpp)
+diff --git a/Libraries/LibIPC/Rust/src/mach.rs b/Libraries/LibIPC/Rust/src/mach.rs
+index f6f5a0e1e09af711a6b970dae15136458fb3f8a5..1617ee724d757bc8f09235e30d1ddc2f2d72da39 100644
+--- a/Libraries/LibIPC/Rust/src/mach.rs
++++ b/Libraries/LibIPC/Rust/src/mach.rs
+@@ -190,6 +190,17 @@ pub enum PortRight {
+     PortSet,
+ }
+ 
++/// Has what stands for a process in an iOS app call the function as it ends.
++#[cfg(target_os = "ios")]
++pub fn call_as_process_ends(callback: extern "C" fn()) {
++    // NB: The iOS port links a definition into the app and into each of its helpers.
++    unsafe extern "C" {
++        fn ladybird_call_as_helper_ends(callback: extern "C" fn());
++    }
++    // SAFETY: The call only keeps the function, which lives as long as the code does.
++    unsafe { ladybird_call_as_helper_ends(callback) };
++}
++
+ /// One right to a Mach port, given back to the kernel when dropped.
+ #[derive(Debug)]
+ pub struct MachPort {
 diff --git a/Libraries/LibIPC/Rust/src/startup_transport.rs b/Libraries/LibIPC/Rust/src/startup_transport.rs
 index 484090d95a4d06c1c828d316db2ba31357a6cc59..1d755d0b867a3dc6d4f946021494d88d1816eb9e 100644
 --- a/Libraries/LibIPC/Rust/src/startup_transport.rs
@@ -42,6 +64,57 @@ index 484090d95a4d06c1c828d316db2ba31357a6cc59..1d755d0b867a3dc6d4f946021494d88d
      let server_port = mach::look_up_from_bootstrap_server(server_name)
          .map_err(|error| format!("could not look up Mach server '{server_name}': {error}"))?;
      let (receive_right, send_right) =
+diff --git a/Libraries/LibIPC/Rust/src/transport_mach_port.rs b/Libraries/LibIPC/Rust/src/transport_mach_port.rs
+index 58d31adbc71deedab36f9e2f8b83f588b8aebb87..022c9e314a20c1a3f637bbc1a5e84b96952795f6 100644
+--- a/Libraries/LibIPC/Rust/src/transport_mach_port.rs
++++ b/Libraries/LibIPC/Rust/src/transport_mach_port.rs
+@@ -472,6 +472,33 @@ enum Route {
+     Unknown,
+ }
+ 
++/// Has the peer of every transport notice that this end is gone, as it does when the process ends. On iOS, what stands
++/// for a process is a part of the app, which goes on and keeps the rights that nothing releases.
++#[cfg(target_os = "ios")]
++extern "C" fn abandon_every_transport() {
++    let Some(io_thread) = IO_THREAD.get() else {
++        return;
++    };
++    let transports: Vec<_> = lock(&io_thread.registrations)
++        .values()
++        .filter_map(|registration| match registration {
++            Registration::Receive(transport) => Some(Arc::clone(transport)),
++            _ => None,
++        })
++        .collect();
++    for transport in transports {
++        // NB: The calling thread, which never returns from here, may be the one that holds the lock.
++        for _ in 0..50 {
++            if let Ok(mut send) = transport.send.try_lock() {
++                send.sending_is_over = true;
++                drop(send.send_right.take());
++                break;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(1));
++        }
++    }
++}
++
+ /// The IO thread of every transport in the process. It waits on one port set, which holds the receive right of each
+ /// transport, and finds the transport a message is for by the port it came in on. Each message costs this thread a
+ /// copy and a wakeup of its owner, so the messages of other transports hold one up only briefly.
+@@ -501,6 +528,12 @@ fn shared_io_thread() -> &'static SharedIoThread {
+ }
+ 
+ fn start_mach_io_thread() -> std::io::Result<&'static SharedIoThread> {
++    // NB: Every copy of this crate that a program is made of has an IO thread, so each registers for itself.
++    #[cfg(target_os = "ios")]
++    {
++        static REGISTRATION: std::sync::Once = std::sync::Once::new();
++        REGISTRATION.call_once(|| mach::call_as_process_ends(abandon_every_transport));
++    }
+     start_shared_io_thread(
+         &IO_THREAD,
+         "IPC IO (Mach)",
 diff --git a/Libraries/LibIPC/TransportBootstrapMach.cpp b/Libraries/LibIPC/TransportBootstrapMach.cpp
 index 6830a154f17808e27f7de4187cc5a2a2b58911dd..2c7f9ad483446d3921dc7b25add56b7080390746 100644
 --- a/Libraries/LibIPC/TransportBootstrapMach.cpp

@@ -5,7 +5,6 @@
 #include "InProcess.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -28,11 +27,6 @@
 #include <unistd.h>
 #include <vector>
 
-static std::vector<std::pair<std::string, int (*)()>> dbg_counters;
-static std::atomic<int> dbg_app;
-static std::atomic<char> dbg_open[16384];
-extern "C" int pipe(int f[2]) { static auto r = (int (*)(int*))dlsym(RTLD_NEXT, "pipe"); int x = r(f); if (!x) { dbg_open[f[0]] = 1; dbg_open[f[1]] = 1; } return x; }
-extern "C" int close(int f) { static auto r = (int (*)(int))dlsym(RTLD_NEXT, "close"); if (f >= 0 && f < 16384) dbg_open[f] = 0; return r(f); }
 namespace {
 
 // NB: Above every PID that the system uses, so that one of ours is never taken for that of a process.
@@ -169,7 +163,6 @@ void* reclaim_helpers(void*)
         to_reclaim.erase(next);
         state().helpers.erase(it);
 
-        { int a = 0; for (auto& x : dbg_open) a += x; fprintf(stderr, "DBG before reclaim of %d: app %d", pid, a); for (auto& c : dbg_counters) fprintf(stderr, " %s %d", c.first.c_str() + 10, c.second()); fprintf(stderr, "\n"); }
         lock.unlock();
         bool can_run_another = helper->library.reclaim() != 0;
         lock.lock();
@@ -289,7 +282,6 @@ int find_library(std::string const& name, Library& result)
         fprintf(stderr, "Could not load the helper %s: %s\n", name.c_str(), dlerror());
         return ENOEXEC;
     }
-    if (auto f = (int (*)())dlsym(library, "dbg_count")) dbg_counters.push_back({ name, f });
     result = {
         .name = name,
         .run = reinterpret_cast<LadybirdRunHelper>(dlsym(library, LADYBIRD_RUN_HELPER_NAME)),
@@ -340,6 +332,9 @@ int start_helper(pid_t* pid, char const* executable, char* const argv[])
 }
 
 extern "C" {
+
+// NB: The app ends as a process does.
+void ladybird_call_as_helper_ends(void (*)()) { }
 
 void ladybird_set_helper_directories(char const* library_directory, char const* copies_directory)
 {

@@ -6,7 +6,11 @@ Navegador nativo para iPhone e iPad com o motor do [Ladybird](https://github.com
 JavaScript rodam no motor dele (LibWeb e LibJS), sem o WebKit da Apple. A interface é UIKit. O resultado é um IPA **não
 assinado**, pensado para o LiveContainer, e funciona **sem JIT**.
 
-Isto não é um projeto oficial do Ladybird, que ainda é pré-alfa: há sites que não funcionam bem.
+O próprio Ladybird ainda é pré-alfa: há sites que não funcionam bem.
+
+## Baixar
+
+O IPA está em [Releases](https://github.com/eng-brener/ladybird-ios/releases).
 
 ## Compilar
 
@@ -25,6 +29,9 @@ A primeira vez compila também as bibliotecas de terceiros (Skia, ANGLE, FFmpeg,
 
 O IPA sai sem assinatura nenhuma, também nas bibliotecas de dentro dele. Importe-o no LiveContainer, ou assine-o com a ferramenta
 que preferir. Exige iOS 17.4 ou mais novo e um aparelho arm64.
+
+As bibliotecas em `Frameworks` também precisam ser assinadas. Se o app mostrar "O navegador não pôde iniciar. posix_spawn: Exec
+format error", o provável é que elas não foram.
 
 ### Testar
 
@@ -74,6 +81,9 @@ cópia da biblioteca e tem assim suas próprias variáveis globais.
 
 O auxiliar das páginas é o único com várias instâncias que vêm e vão. Quando uma termina, `InProcessHelper.c` para as threads dela,
 devolve a memória e os arquivos abertos e restaura as variáveis globais; a próxima página reaproveita a mesma biblioteca.
+
+O heap de JavaScript precisa ficar nos primeiros endereços da memória. O app reserva até 1 GiB deles ao abrir e dá de 64 a
+512 MiB a cada página, que os devolve quando termina.
 
 Um app de iOS tem pouco espaço de endereços, e todas as abas dividem o mesmo. Por isso as reservas de memória do motor são menores
 do que no macOS, e só a aba visível e até 3 outras ficam carregadas, em geral. As demais são descartadas e recarregam quando você

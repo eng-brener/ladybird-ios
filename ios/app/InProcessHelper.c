@@ -61,7 +61,8 @@ struct ThreadLocalDestructor {
 enum { MaximumThreads = 512,
     MaximumRanges = 8192,
     MaximumKeys = 256,
-    MaximumDescriptors = 16384 };
+    MaximumDescriptors = 16384,
+    MaximumExitCallbacks = 32 };
 
 // What outlives an instance, unlike the other globals. See restore_globals().
 static struct {
@@ -69,6 +70,8 @@ static struct {
     atomic_bool has_exited;
     atomic_int phase;
     atomic_int quitting_threads;
+    atomic_int exit_callback_count;
+    _Atomic(void (*)(void)) exit_callbacks[MaximumExitCallbacks];
 
     // Guards the lists below.
     os_unfair_lock lock;
@@ -117,12 +120,27 @@ static void* system_function(_Atomic(void*)* cache, char const* name)
     return function;
 }
 
+// LibIPC calls this, so that others hear of the exit as their connections to the helper end.
+void ladybird_call_as_helper_ends(void (*callback)(void));
+void ladybird_call_as_helper_ends(void (*callback)(void))
+{
+    int index = atomic_fetch_add(&s_keep.exit_callback_count, 1);
+    if (index < MaximumExitCallbacks)
+        atomic_store(&s_keep.exit_callbacks[index], callback);
+}
+
 // Ends what stands for the process: the app hears of the exit, and the calling thread stops for good. The other threads
 // of the helper wait for work that never comes, until ladybird_reclaim_helper() ends them all.
 __attribute__((noreturn)) static void exit_helper(int wait_status)
 {
-    if (!atomic_exchange(&s_keep.has_exited, true))
+    if (!atomic_exchange(&s_keep.has_exited, true)) {
+        for (int i = 0; i < MaximumExitCallbacks; ++i) {
+            void (*callback)(void) = atomic_load(&s_keep.exit_callbacks[i]);
+            if (callback)
+                callback();
+        }
         s_keep.host.did_exit(s_keep.host.pid, wait_status);
+    }
     for (;;)
         sleep(1000000);
 }
@@ -779,6 +797,10 @@ __attribute__((visibility("default"))) int ladybird_reclaim_helper(void)
     s_keep.zone = NULL;
     for_each_section(restore_section, NULL);
 
+    // NB: The next instance registers them again.
+    for (int i = 0; i < MaximumExitCallbacks; ++i)
+        atomic_store(&s_keep.exit_callbacks[i], NULL);
+    atomic_store(&s_keep.exit_callback_count, 0);
     s_keep.needs_initializers = true;
     atomic_store(&s_keep.has_exited, false);
     atomic_store(&s_keep.phase, Phase_Running);
@@ -807,15 +829,3 @@ __attribute__((visibility("default"))) void ladybird_run_helper(struct LadybirdH
 #endif
     exit(main(argc, argv));
 }
-
-#include <stdio.h>
-#include <execinfo.h>
-static _Thread_local int dbg_in;
-#ifndef LADYBIRD_REUSE_HELPER
-static atomic_int dbg_open[16384];
-int pipe(int f[2]) { int r = SYSTEM_FUNCTION(pipe)(f); if (r == 0) { dbg_open[f[0]] = 1; dbg_open[f[1]] = 1; } return r; }
-int close(int f) { if (f >= 0 && f < 16384) dbg_open[f] = 0; return SYSTEM_FUNCTION(close)(f); }
-__attribute__((visibility("default"))) int dbg_count(void) { int n = 0; for (int i = 0; i < 16384; ++i) n += dbg_open[i]; return n; }
-#else
-__attribute__((visibility("default"))) int dbg_count(void) { int n = 0; for (int i = 0; i < 16384; ++i) n += s_keep.descriptors[i]; return n; }
-#endif
