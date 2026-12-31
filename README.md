@@ -25,6 +25,17 @@ scripts/build.sh simulator   # build/iphonesimulator/Ladybird.app
 
 A primeira vez compila também as bibliotecas de terceiros (Skia, ANGLE, FFmpeg, ICU…), com cache em `build/vcpkg-cache`.
 
+### Sem um Mac
+
+O workflow `IPA` compila em um Mac do GitHub, e o IPA fica nos artefatos da execução:
+
+```sh
+gh workflow run ipa.yml
+gh run download <execução>
+```
+
+Se uma execução passar do limite de seis horas, rode de novo: a próxima continua de onde ela parou.
+
 ### Instalar
 
 O IPA sai sem assinatura nenhuma, também nas bibliotecas de dentro dele. Importe-o no LiveContainer, ou assine-o com a ferramenta
