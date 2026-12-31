@@ -1,3 +1,18 @@
+diff --git a/Libraries/LibCore/AnonymousBuffer.cpp b/Libraries/LibCore/AnonymousBuffer.cpp
+index cefd12410bab9b2b15e70438f681543fee5d8a92..f0d267143b8a5a5afcdefbd933341b1f95c87a9c 100644
+--- a/Libraries/LibCore/AnonymousBuffer.cpp
++++ b/Libraries/LibCore/AnonymousBuffer.cpp
+@@ -120,8 +120,9 @@ ErrorOr<void> AnonymousBuffer::validate_backing_size() const
+ #endif
+ 
+     auto file_status = TRY(Core::System::fstat(fd()));
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+     // Shared memory has no file type here, and a regular file could shrink after the size check.
++    // NB: On iOS, it is a regular file. See System::anon_create().
+     if (S_ISREG(file_status.st_mode))
+         return Error::from_string_literal("Anonymous buffer is backed by a regular file");
+ #endif
 diff --git a/Libraries/LibCore/CMakeLists.txt b/Libraries/LibCore/CMakeLists.txt
 index a88ef208d7e34a19691bd061b490c83256d1b900..545c8bdf005bef9db3a87702bbee530423847f42 100644
 --- a/Libraries/LibCore/CMakeLists.txt
@@ -95,3 +110,138 @@ index a9d4cf90faadc2474593c2206886c2416a2d8384..294067a1792f32c041462489a67a6d6c
  #    include <bootstrap.h>
  #endif
  
+diff --git a/Libraries/LibCore/Rust/src/anonymous_buffer.rs b/Libraries/LibCore/Rust/src/anonymous_buffer.rs
+index bda6d5115b6e84d3fc6dbc07017f281346cfcd6a..492886f6f71696218bc0add46fcb8e422509ca3f 100644
+--- a/Libraries/LibCore/Rust/src/anonymous_buffer.rs
++++ b/Libraries/LibCore/Rust/src/anonymous_buffer.rs
+@@ -301,8 +301,8 @@ mod platform {
+                 .map_read_write()?
+                 .copy_from(0, bytes)
+                 .expect("the mapping has room for the bytes");
+-            // SAFETY: shm_open() reads a NUL-terminated name and returns a new descriptor.
+-            let read_only_fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
++            // SAFETY: This reads a NUL-terminated name and returns a new descriptor.
++            let read_only_fd = unsafe { crate::system::open_shared_memory_object(name, libc::O_RDONLY) };
+             if read_only_fd < 0 {
+                 return Err(io::Error::last_os_error());
+             }
+@@ -377,7 +377,8 @@ mod platform {
+         };
+         let status = status_of(file.as_fd())?;
+         // Shared memory has no file type here, and a regular file could shrink after the size check.
+-        #[cfg(target_vendor = "apple")]
++        // NB: On iOS, shared memory is a regular file. See LibCore's system.rs.
++        #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
+         if status.st_mode & libc::S_IFMT == libc::S_IFREG {
+             return Err(io::Error::new(
+                 io::ErrorKind::InvalidData,
+diff --git a/Libraries/LibCore/Rust/src/system.rs b/Libraries/LibCore/Rust/src/system.rs
+index 39181aa74f98a2c87ae42932ff1addfc8f94ff54..5b2f5e190168a35266f7da3a2c59d4c8c2fd378b 100644
+--- a/Libraries/LibCore/Rust/src/system.rs
++++ b/Libraries/LibCore/Rust/src/system.rs
+@@ -27,6 +27,31 @@ pub fn create_anonymous_file() -> io::Result<OwnedFd> {
+     with_new_shared_memory_object(|_, file| Ok(file))
+ }
+ 
++#[cfg(not(any(target_os = "linux", target_os = "ios")))]
++fn shared_memory_object_name(random: u64) -> io::Result<std::ffi::CString> {
++    std::ffi::CString::new(format!("/shm-{random:016x}")).map_err(|_| io::ErrorKind::InvalidInput.into())
++}
++
++/// The sandbox of iOS refuses shm_open() to an app without an app group, so a file in the app's own temporary directory
++/// takes the place of the object.
++#[cfg(target_os = "ios")]
++fn shared_memory_object_name(random: u64) -> io::Result<std::ffi::CString> {
++    use std::os::unix::ffi::OsStringExt;
++
++    let path = std::env::temp_dir().join(format!("shm-{random:016x}"));
++    std::ffi::CString::new(path.into_os_string().into_vec()).map_err(|_| io::ErrorKind::InvalidInput.into())
++}
++
++/// Returns a new descriptor, or a negative number with the error in errno.
++#[cfg(not(target_os = "linux"))]
++pub(crate) unsafe fn open_shared_memory_object(name: &std::ffi::CStr, flags: libc::c_int) -> libc::c_int {
++    // NB: Both read a NUL-terminated name.
++    #[cfg(not(target_os = "ios"))]
++    return unsafe { libc::shm_open(name.as_ptr(), flags, 0o600) };
++    #[cfg(target_os = "ios")]
++    return unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
++}
++
+ /// Calls the function with a new shared memory object, which has its name only until the function returns.
+ #[cfg(not(target_os = "linux"))]
+ pub(crate) fn with_new_shared_memory_object(
+@@ -39,10 +64,9 @@ pub(crate) fn with_new_shared_memory_object(
+     //     the returned descriptor keeps it alive. O_EXCL makes the open fail if the name already exists, so try another one.
+     for attempt in 0u32..16 {
+         let random = RandomState::new().hash_one((std::process::id(), std::time::Instant::now(), attempt));
+-        let name = std::ffi::CString::new(format!("/shm-{random:016x}"))
+-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+-        // NB: shm_open() reads a NUL-terminated name and returns a new descriptor.
+-        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
++        let name = shared_memory_object_name(random)?;
++        // NB: This reads a NUL-terminated name and returns a new descriptor.
++        let fd = unsafe { open_shared_memory_object(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) };
+         if fd < 0 {
+             let error = io::Error::last_os_error();
+             if error.raw_os_error() == Some(libc::EEXIST) {
+@@ -58,8 +82,12 @@ pub(crate) fn with_new_shared_memory_object(
+         } else {
+             use_object(&name, fd)
+         };
+-        // NB: shm_unlink() reads a NUL-terminated name.
+-        if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
++        // NB: This reads a NUL-terminated name.
++        #[cfg(not(target_os = "ios"))]
++        let unlinked = unsafe { libc::shm_unlink(name.as_ptr()) };
++        #[cfg(target_os = "ios")]
++        let unlinked = unsafe { libc::unlink(name.as_ptr()) };
++        if unlinked != 0 {
+             return Err(io::Error::last_os_error());
+         }
+         return result;
+diff --git a/Libraries/LibCore/StandardPaths.cpp b/Libraries/LibCore/StandardPaths.cpp
+index 0a295e4d832140249351ef18ba2e2c435628c00a..6dca6c9fffb56a8344133d8a0970d77d68143419 100644
+--- a/Libraries/LibCore/StandardPaths.cpp
++++ b/Libraries/LibCore/StandardPaths.cpp
+@@ -329,6 +329,9 @@ ByteString StandardPaths::tempfile_directory()
+ {
+ #if defined(AK_OS_WINDOWS)
+     return getenv("TEMP");
++#elif defined(AK_OS_IOS)
++    // An app can only write to its own directories. Engine.mm sets this.
++    return LexicalPath::canonicalized_path(get_environment_if_not_empty("TMPDIR"sv).value_or("/tmp"sv));
+ #else
+     return "/tmp";
+ #endif
+diff --git a/Libraries/LibCore/System.cpp b/Libraries/LibCore/System.cpp
+index 0da38075ef5b1662425b33bdb1f15a7086a903ab..83be959505ac6c345859e650c1165c22615ad440 100644
+--- a/Libraries/LibCore/System.cpp
++++ b/Libraries/LibCore/System.cpp
+@@ -14,6 +14,7 @@
+ #include <AK/ScopeGuard.h>
+ #include <AK/StdLibExtras.h>
+ #include <AK/Vector.h>
++#include <LibCore/StandardPaths.h>
+ #include <LibCore/System.h>
+ #include <limits.h>
+ #include <stdarg.h>
+@@ -254,6 +255,18 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
+     fd = memfd_create("", linux_options);
+ #elif defined(SHM_ANON)
+     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
++#elif defined(AK_OS_IOS)
++    // The sandbox of iOS refuses shm_open() to an app without an app group, so this is a file in the app's own temporary
++    // directory, which only the returned fd keeps alive.
++    static Atomic<u32> shared_memory_id = 0;
++    auto path = ByteString::formatted("{}/shm-{:016x}-{:08x}", StandardPaths::tempfile_directory(), get_random<u64>(), shared_memory_id++);
++    // NB: Not mkstemp(), as InProcessHelper.c would not know that the descriptor belongs to the helper.
++    fd = ::open(path.characters(), O_RDWR | O_CREAT | O_EXCL | options, 0600);
++    if (fd >= 0 && ::unlink(path.characters()) == -1) {
++        auto saved_errno = errno;
++        TRY(close(fd));
++        return Error::from_errno(saved_errno);
++    }
+ #elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
+     // Create the shared memory object under an unpredictable, single-use name, and unlink it immediately — so only the
+     // returned fd keeps it alive. Use O_EXCL to ensure that if the name already exists, the open fails.

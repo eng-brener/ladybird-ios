@@ -1,0 +1,27 @@
+name: Set up
+description: The tools that the build needs, and Ladybird with our changes
+runs:
+  using: composite
+  steps:
+    - name: Make room
+      shell: bash
+      run: |
+        df -h /
+        keep="$(cd "$(xcode-select -p)/../.." && pwd -P)"
+        for xcode in /Applications/Xcode*.app; do
+          [ -L "$xcode" ] || [ "$xcode" = "$keep" ] || sudo rm -rf "$xcode"
+        done
+        sudo rm -rf "$HOME/Library/Android"
+        df -h /
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Install tools
+      shell: bash
+      run: |
+        brew install --quiet autoconf autoconf-archive automake ccache libtool make nasm ninja pkg-config sccache
+        echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+    - name: Prepare Ladybird
+      shell: bash
+      run: |
+        scripts/sync.sh
+        rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' upstream/rust-toolchain.toml)" --profile minimal --target aarch64-apple-ios

@@ -1,0 +1,113 @@
+# Builds the unsigned IPA on a Mac of GitHub. The result is an artifact of the run.
+# A job may take six hours at most, so what a run has compiled is kept even if it fails or runs out of time, and the next
+# run goes on from there.
+name: IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, ios-shared-memory-and-ci]
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-${{ github.ref }}
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  libraries:
+    name: Third-party libraries
+    runs-on: xcode-27
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Restore the compiled libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: build/vcpkg-cache
+          key: vcpkg-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vcpkg-
+      - name: Build
+        timeout-minutes: 320
+        run: |
+          mkdir -p build/vcpkg-cache
+          find build/vcpkg-cache -type f | sort > "$RUNNER_TEMP/before"
+          scripts/build-deps.sh device --clean-buildtrees-after-build --clean-packages-after-build
+      - name: See if there is anything new
+        id: new
+        if: always()
+        run: |
+          df -h /
+          find build/vcpkg-cache -type f | sort > "$RUNNER_TEMP/after"
+          cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || echo "any=true" >> "$GITHUB_OUTPUT"
+      - name: Save the compiled libraries
+        if: always() && steps.new.outputs.any == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/vcpkg-cache
+          key: vcpkg-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Keep the logs of what failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vcpkg-logs
+          path: build/vcpkg/buildtrees/*/*.log
+          if-no-files-found: ignore
+
+  app:
+    name: App
+    needs: libraries
+    runs-on: xcode-27
+    timeout-minutes: 355
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/build/ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
+      SCCACHE_DIR: ${{ github.workspace }}/build/sccache
+      SCCACHE_CACHE_SIZE: 2G
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Restore the compiled libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: build/vcpkg-cache
+          key: vcpkg-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vcpkg-
+      - name: Restore the compiled files
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/ccache
+            build/sccache
+          key: objects-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: objects-
+      - name: Build
+        timeout-minutes: 320
+        run: scripts/build.sh device
+      - name: Show statistics
+        if: always()
+        run: |
+          df -h /
+          ccache --show-stats || true
+          sccache --show-stats || true
+          sccache --stop-server || true
+      - name: Save the compiled files
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/ccache
+            build/sccache
+          key: objects-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ladybird-unsigned-ipa
+          path: dist/*.ipa
+          if-no-files-found: error

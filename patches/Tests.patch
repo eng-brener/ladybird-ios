@@ -1,0 +1,14 @@
+diff --git a/Tests/LibGfx/Rust/src/lib.rs b/Tests/LibGfx/Rust/src/lib.rs
+index a405ac5e0aff538c1f10caa6414b89152801dd1f..a2634a0419c2703d3a463178ee062c855da6b9c9 100644
+--- a/Tests/LibGfx/Rust/src/lib.rs
++++ b/Tests/LibGfx/Rust/src/lib.rs
+@@ -117,7 +117,8 @@ pub fn install_font_service(additional_directories: &[&Path]) {
+             service,
+             &mut catalog,
+             &mut catalog_size,
+-            &mut generation
++            &mut generation,
++            &mut 0
+         ));
+         assert!(font_database_rust_install_font_service(
+             handle.expect("the service gives a handle"),
