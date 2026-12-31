@@ -714,6 +714,8 @@ ErrorOr<void> run_engine()
 
     auto* bundle_path = NSBundle.mainBundle.bundlePath;
     setenv("LADYBIRD_IOS_BUNDLE_PATH", bundle_path.fileSystemRepresentation, 1);
+    // NB: Shared memory is made of files in this directory, so this comes before anything else of the engine.
+    setenv("TMPDIR", NSTemporaryDirectory().fileSystemRepresentation, 1);
     auto* copies = [NSTemporaryDirectory() stringByAppendingPathComponent:@"helpers"];
     [NSFileManager.defaultManager removeItemAtPath:copies error:nil];
     // NB: The signals about helpers that ended go to this thread.

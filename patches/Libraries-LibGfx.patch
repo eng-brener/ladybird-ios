@@ -1,0 +1,71 @@
+diff --git a/Libraries/LibGfx/Font/FontService.cpp b/Libraries/LibGfx/Font/FontService.cpp
+index dac43e69faa0f7e75e6a63faa62daa9f1cd5932e..33310ffd2a4b1b6feb64885377cb9c3b427d38db 100644
+--- a/Libraries/LibGfx/Font/FontService.cpp
++++ b/Libraries/LibGfx/Font/FontService.cpp
+@@ -36,8 +36,14 @@ ErrorOr<FontService::Catalog> FontService::clone_catalog()
+ {
+     ptrdiff_t file = -1;
+     Catalog catalog;
+-    if (!FFI::font_service_rust_clone_catalog(m_host, &file, &catalog.size, &catalog.generation))
++    i32 error_code = 0;
++    if (!FFI::font_service_rust_clone_catalog(m_host, &file, &catalog.size, &catalog.generation, &error_code)) {
++#if !defined(AK_OS_WINDOWS)
++        if (error_code != 0)
++            return Error::from_syscall("Unable to share the font catalog"sv, error_code);
++#endif
+         return Error::from_string_literal("Unable to share the font catalog");
++    }
+ #if defined(AK_OS_WINDOWS)
+     catalog.file = IPC::File::adopt_handle(Core::Handle::adopt(reinterpret_cast<void*>(file)));
+ #else
+diff --git a/Libraries/LibGfx/Rust/src/system_fonts/host.rs b/Libraries/LibGfx/Rust/src/system_fonts/host.rs
+index 375a1f1e10f63b0d84d86b427de6b7452b7c9515..d16c276ec5bd4d3f6b72fa4dc9ea17a96fc835b1 100644
+--- a/Libraries/LibGfx/Rust/src/system_fonts/host.rs
++++ b/Libraries/LibGfx/Rust/src/system_fonts/host.rs
+@@ -206,19 +206,25 @@ pub unsafe extern "C" fn font_service_rust_connect(
+ }
+ 
+ /// Writes a file descriptor of the catalog, or a handle on Windows, that the caller takes over, with the size and the
+-/// generation of the catalog. Waits until the fonts are listed. Returns false if the catalog cannot be shared.
++/// generation of the catalog. Waits until the fonts are listed. Returns false if the catalog cannot be shared, with the
++/// system's error code, or 0 if there is none.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn font_service_rust_clone_catalog(
+     host: &FontServiceHost,
+     file: &mut isize,
+     size: &mut u64,
+     generation: &mut u64,
++    error_code: &mut i32,
+ ) -> bool {
+-    let Ok(AnonymousBuffer {
+-        shared_memory: Some((catalog_size, catalog)),
+-    }) = host.service.clone_catalog()
+-    else {
+-        return false;
++    let (catalog_size, catalog) = match host.service.clone_catalog() {
++        Ok(AnonymousBuffer {
++            shared_memory: Some(shared_memory),
++        }) => shared_memory,
++        Ok(_) => return false,
++        Err(error) => {
++            *error_code = error.raw_os_error().unwrap_or(0);
++            return false;
++        }
+     };
+     *file = into_raw_file(catalog);
+     *size = catalog_size;
+diff --git a/Libraries/LibGfx/Rust/src/system_fonts/service.rs b/Libraries/LibGfx/Rust/src/system_fonts/service.rs
+index 569dc3ed994417b194b70360174a6987a139c2e2..bfdb129c26004cd30f6cf670492ec136f535a4bb 100644
+--- a/Libraries/LibGfx/Rust/src/system_fonts/service.rs
++++ b/Libraries/LibGfx/Rust/src/system_fonts/service.rs
+@@ -242,7 +242,9 @@ impl FontService {
+     pub(super) fn clone_catalog(&self) -> io::Result<AnonymousBuffer> {
+         self.with_fonts(|fonts| match &fonts.catalog {
+             Ok(catalog) => duplicate_anonymous_buffer(catalog),
+-            Err(error) => Err(error.kind().into()),
++            Err(error) => Err(error
++                .raw_os_error()
++                .map_or_else(|| error.kind().into(), io::Error::from_raw_os_error)),
+         })
+     }
+ 
